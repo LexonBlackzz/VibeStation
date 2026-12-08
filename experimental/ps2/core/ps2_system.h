@@ -42,6 +42,9 @@ public:
     // delays IOP-raised EE interrupts and SIF starts by at most this amount.
     void set_iop_sync_window(u64 cycles) { iop_sync_window_ = cycles; }
     [[nodiscard]] u64 iop_sync_window() const { return iop_sync_window_; }
+    // Native IOP blocks (IopJit); off runs every IOP instruction through
+    // the interpreter, for A/B comparison.
+    void set_iop_native(bool enabled) { iop_native_ = enabled; }
     Bios& bios(){return bios_;} const Bios& bios()const{return bios_;}
     EeRam& ram(){return ram_;} const EeRam& ram()const{return ram_;}
     IopRam& iop_ram(){return iop_ram_;} const IopRam& iop_ram()const{return iop_ram_;}
@@ -211,5 +214,6 @@ private:
     std::array<u64, 64> native_fallback_opcodes_{};
     std::array<u64, 8> idle_skip_reasons_{};
     u64 iop_sync_window_ = 0;
+    bool iop_native_ = true;
 };
 } // namespace ps2

@@ -1481,6 +1481,7 @@ int main(int argc, char** argv) {
     bool gs_thread = false;
     bool detailed_gs_stats = false;
     bool audio_only = false;
+    bool iop_native = true;
     ps2::u64 iop_sync_window = 0;
     const char* display_path = nullptr;
     std::string wav_path;
@@ -1494,6 +1495,7 @@ int main(int argc, char** argv) {
         else if (option == "--gs-thread") gs_thread = true;
         else if (option == "--detailed-gs-stats") detailed_gs_stats = true;
         else if (option == "--audio-only") audio_only = true;
+        else if (option == "--iop-native-off") iop_native = false;
         else if (option.starts_with("--iop-sync-window=")) {
             iop_sync_window = std::strtoull(
                 std::string(option.substr(18)).c_str(), nullptr, 10);
@@ -1547,6 +1549,8 @@ int main(int argc, char** argv) {
     }
     system.set_iop_sync_window(iop_sync_window);
     std::cout << "IOP_SYNC_WINDOW=" << iop_sync_window << '\n';
+    system.set_iop_native(iop_native);
+    std::cout << "IOP_NATIVE=" << iop_native << '\n';
 
     ps2::u64 remaining = budget;
     bool first_visible_reported = false;
@@ -1668,6 +1672,28 @@ int main(int argc, char** argv) {
     const auto cpu_end = std::clock();
     const double thread_cpu_end = thread_cpu_seconds();
     print_state(system);
+    {
+        // FNV-1a over guest-visible CPU state and RAM, for backend A/B runs.
+        auto fnv = [](const void* data, std::size_t size) {
+            ps2::u64 hash = 1469598103934665603ull;
+            const auto* bytes = static_cast<const unsigned char*>(data);
+            for (std::size_t i = 0; i < size; ++i) {
+                hash = (hash ^ bytes[i]) * 1099511628211ull;
+            }
+            return hash;
+        };
+        const auto& iop = system.iop().state();
+        std::cout << std::hex << std::uppercase
+            << "STATE_HASH IOP_REGS=" << fnv(iop.gpr.data(), sizeof(iop.gpr))
+            << " IOP_HILO=" << (ps2::u64{iop.hi} << 32 | iop.lo)
+            << " IOP_COP0=" << fnv(iop.cop0.data(), sizeof(iop.cop0))
+            << " IOP_RAM=" << fnv(system.iop_ram().data(), ps2::IopRam::kSize)
+            << " EE_RAM=" << fnv(system.ram().data(), ps2::EeRam::kSize)
+            << std::dec << " IOP_PC=" << iop.pc
+            << " IOP_INSTR=" << iop.instructions_executed
+            << " IOP_NATIVE_BLOCKS=" << system.iop().jit_native_blocks()
+            << '\n';
+    }
     if (profile) {
         if (first_visible_reported) {
             const double visible_seconds =
