@@ -501,8 +501,9 @@ void CdRom::reset() {
 
 namespace {
 
-// Track for an image given without a cue sheet. A size that only divides by 2048
-// is a cooked data dump (.iso); anything else is a raw 2352-byte image.
+// Track for an image given without a cue sheet. A size that divides by 2048 is a
+// cooked data dump (.iso) unless it also divides by 2352 and the file starts with
+// the CD sync pattern; anything else is a raw 2352-byte image.
 CdTrack make_cueless_track(const std::string &filename) {
   CdTrack track;
   track.number = 1;
@@ -513,7 +514,13 @@ CdTrack make_cueless_track(const std::string &filename) {
   track.index01_abs_lba = 150;
   track.index01_file_offset = 0;
   const u64 bytes = file_size_bytes(filename);
-  if (bytes != 0 && bytes % 2352u != 0 && bytes % 2048u == 0) {
+  static const u8 kSync[12] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                               0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+  u8 head[12] = {};
+  std::ifstream probe(std::filesystem::path(filename), std::ios::binary);
+  const bool raw_sync = probe.read(reinterpret_cast<char *>(head), sizeof(head)) &&
+                        std::equal(head, head + 12, kSync);
+  if (bytes != 0 && bytes % 2048u == 0 && (bytes % 2352u != 0 || !raw_sync)) {
     track.type = "MODE1/2048";
     track.sector_size = 2048;
   }
@@ -1502,6 +1509,14 @@ bool CdRom::read_sector() {
       } else {
         payload.assign(raw.begin() + 12, raw.begin() + 12 + kRawSectorBytesAfterSync);
       }
+    } else if (raw.size() == 2048u) {
+      // Cooked sector: synthesized header, empty subheader slot, data, zero tail.
+      payload.reserve(kRawSectorBytesAfterSync);
+      payload.insert(payload.end(), last_sector_location_.begin(),
+                     last_sector_location_.begin() + 4);
+      payload.insert(payload.end(), 8u, 0);
+      payload.insert(payload.end(), raw.begin(), raw.end());
+      payload.resize(kRawSectorBytesAfterSync, 0);
     } else {
       payload = raw;
     }
