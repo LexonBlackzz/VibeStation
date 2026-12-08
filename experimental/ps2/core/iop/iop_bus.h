@@ -71,6 +71,19 @@ public:
     }
     [[nodiscard]] u64 ram_generation() const { return ram_.generation(); }
 
+    // IOP JIT access to RAM backing and per-page code generations.
+    [[nodiscard]] u8* jit_ram_data() { return ram_.data(); }
+    [[nodiscard]] u32* jit_page_generations() {
+        return ram_.page_generation_data();
+    }
+    [[nodiscard]] u32 jit_page_generation(u32 address) const {
+        return ram_.page_generation(to_physical(address));
+    }
+    void jit_track_code_page(u32 address) {
+        ram_.track_code_page(to_physical(address));
+    }
+    void jit_note_ram_stores() { ram_.note_direct_write(); }
+
     [[nodiscard]] bool interrupt_pending() const;
     [[nodiscard]] u16 sif_dma_ready_mask() const;
     void raise_dma_irq(u32 channel);

@@ -36,12 +36,36 @@ public:
     }
     // Advances on every write; lets callers cache facts about RAM contents.
     [[nodiscard]] u64 generation() const { return generation_; }
+    // The IOP JIT stores straight into data(); it calls this afterwards so
+    // generation() still covers those writes.
+    void note_direct_write() { ++generation_; }
+
+    // Per-4 KiB-page generations for the IOP JIT. Only pages registered
+    // with track_code_page() advance on C++ writes; native stores bump
+    // their page themselves.
+    static constexpr u32 kPageSize = 4096u;
+    static constexpr u32 kPageCount =
+        static_cast<u32>(kSize) / kPageSize;
+    [[nodiscard]] u8* data() { return data_.data(); }
+    [[nodiscard]] const u8* data() const { return data_.data(); }
+    [[nodiscard]] u32 page_generation(u32 offset) const {
+        return page_generations_[(offset & (kSize - 1u)) / kPageSize];
+    }
+    [[nodiscard]] u32* page_generation_data() {
+        return page_generations_.data();
+    }
+    void track_code_page(u32 offset) {
+        tracked_code_pages_[(offset & (kSize - 1u)) / kPageSize] = 1u;
+    }
 
 private:
+    void note_write(u32 offset, std::size_t width);
     [[nodiscard]] bool contains(u32 offset, std::size_t width) const;
 
     std::vector<u8> data_;
     u64 generation_ = 0;
+    std::vector<u32> page_generations_;
+    std::vector<u8> tracked_code_pages_;
 };
 
 } // namespace ps2

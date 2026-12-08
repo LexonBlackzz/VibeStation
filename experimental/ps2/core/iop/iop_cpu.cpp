@@ -1,6 +1,7 @@
 #include "core/iop/iop_cpu.h"
 
 #include "core/iop/iop_bus.h"
+#include "core/iop/iop_jit.h"
 
 #include <algorithm>
 #include <iomanip>
@@ -33,6 +34,21 @@ bool sub_overflow(s32 lhs, s32 rhs, s32& result) {
 
 } // namespace
 
+IopCpu::IopCpu(IopBus& bus)
+    : bus_(bus),
+      jit_(std::make_unique<IopJit>()) {}
+
+IopCpu::~IopCpu() = default;
+
+u32 IopCpu::run_native_quiet(u32 maximum_instructions) {
+    if (maximum_instructions == 0u) return 0u;
+    return jit_->run(*this, maximum_instructions);
+}
+
+u64 IopCpu::jit_native_blocks() const {
+    return jit_->block_executed_count();
+}
+
 void IopCpu::reset(u32 entry_point) {
     state_ = {};
     state_.pc = entry_point;
@@ -46,6 +62,7 @@ void IopCpu::reset(u32 entry_point) {
     next_is_delay_slot_ = false;
     halted_ = false;
     halt_reason_.clear();
+    jit_->clear();
 }
 
 void IopCpu::clear_halt() {
