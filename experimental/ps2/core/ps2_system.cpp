@@ -1,6 +1,7 @@
 #include "core/ps2_system.h"
 
 #include <algorithm>
+#include <chrono>
 
 namespace ps2 {
 namespace {
@@ -530,7 +531,26 @@ bool Ps2System::step_ee_core(std::string& error) {
     if (gs_.irq_pending()) hw_.raise_intc(0);
     return advance_iop_for_ee_step(error);
 }
+namespace {
+struct HostProfileScope {
+    u64* sink;
+    std::chrono::steady_clock::time_point start{};
+    HostProfileScope(bool enabled, u64& total)
+        : sink(enabled ? &total : nullptr) {
+        if (sink) start = std::chrono::steady_clock::now();
+    }
+    ~HostProfileScope() {
+        if (sink) {
+            *sink += static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - start).count());
+        }
+    }
+};
+} // namespace
+
 void Ps2System::advance_iop_for_ee_cycles(u64 cycles, std::string& error) {
+    const HostProfileScope profile(host_profile.enabled, host_profile.iop_ns);
     const u64 total_phase = ee_iop_phase_ + cycles;
     ee_iop_phase_ = static_cast<u32>(total_phase & 7u);
     const u64 steps = total_phase / 8u;
@@ -2020,6 +2040,7 @@ u64 Ps2System::try_skip_poll_loop(u64 budget, std::string& error) {
 }
 
 u64 Ps2System::run_ee(u64 instruction_budget,std::string& error){
+    const HostProfileScope profile(host_profile.enabled, host_profile.run_ns);
     error.clear();
     if(!bios_started_){error="BIOS has not been started.";return 0;}
     u64 executed=0;

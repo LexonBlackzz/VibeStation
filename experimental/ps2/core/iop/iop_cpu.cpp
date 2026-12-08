@@ -49,6 +49,10 @@ u64 IopCpu::jit_native_blocks() const {
     return jit_->block_executed_count();
 }
 
+u64 IopCpu::jit_native_instructions() const {
+    return jit_->instruction_count();
+}
+
 void IopCpu::reset(u32 entry_point) {
     state_ = {};
     state_.pc = entry_point;

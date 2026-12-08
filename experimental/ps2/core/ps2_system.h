@@ -45,6 +45,10 @@ public:
     // Native IOP blocks (IopJit); off runs every IOP instruction through
     // the interpreter, for A/B comparison.
     void set_iop_native(bool enabled) { iop_native_ = enabled; }
+    // Opt-in host wall-clock time spent in run_ee() and, inside it, in
+    // IOP catch-up. Cumulative; readers take deltas.
+    struct HostProfile { bool enabled = false; u64 run_ns = 0; u64 iop_ns = 0; };
+    HostProfile host_profile;
     Bios& bios(){return bios_;} const Bios& bios()const{return bios_;}
     EeRam& ram(){return ram_;} const EeRam& ram()const{return ram_;}
     IopRam& iop_ram(){return iop_ram_;} const IopRam& iop_ram()const{return iop_ram_;}

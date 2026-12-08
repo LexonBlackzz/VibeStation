@@ -1171,6 +1171,9 @@ void Ps2App::render_ui() {
     if (show_scheduler_) {
         panel_scheduler();
     }
+    if (show_profiler_) {
+        panel_profiler();
+    }
     if (show_settings_) {
         panel_settings();
     }
@@ -1272,6 +1275,7 @@ void Ps2App::menu_bar() {
         ImGui::MenuItem("IOP Debug", "F10", &show_iop_debug_);
         ImGui::MenuItem("GS Debug", "F11", &show_gs_debug_);
         ImGui::MenuItem("Scheduler", nullptr, &show_scheduler_);
+        ImGui::MenuItem("Performance Profiler", nullptr, &show_profiler_);
         ImGui::Separator();
         ImGui::MenuItem("Settings", "Ctrl+,", &show_settings_);
         ImGui::MenuItem("About", nullptr, &show_about_);
@@ -2454,6 +2458,107 @@ void Ps2App::emulation_thread_main() {
     }
 }
 
+namespace {
+enum ProfileCounter : size_t {
+    kProfRunNs, kProfIopNs, kProfEeInstructions, kProfDynInstructions,
+    kProfDynBlocks, kProfDynCompiles, kProfDynGuardExits,
+    kProfDynInvalidationExits, kProfDynCacheFlushes, kProfIopInstructions,
+    kProfIopNativeInstructions, kProfIopNativeBlocks, kProfCount
+};
+} // namespace
+
+void Ps2App::sample_profiler(double seconds) {
+    const auto& dyn = system_.ee().dynarec();
+    const std::array<u64, kProfCount> now{
+        system_.host_profile.run_ns,
+        system_.host_profile.iop_ns,
+        system_.ee().state().instructions_executed,
+        dyn.executed_instructions(),
+        dyn.executed_blocks(),
+        dyn.compiled_blocks(),
+        dyn.guard_exits(),
+        dyn.code_invalidation_exits(),
+        dyn.cache_flushes(),
+        system_.iop().state().instructions_executed,
+        system_.iop().jit_native_instructions(),
+        system_.iop().jit_native_blocks(),
+    };
+    static_assert(kProfCount == std::tuple_size_v<decltype(now)>);
+    for (size_t i = 0; i < kProfCount; ++i) {
+        // Counters restart on reset; treat a drop as an empty window.
+        profile_delta_[i] =
+            now[i] >= profile_prev_[i] ? now[i] - profile_prev_[i] : 0u;
+    }
+    profile_prev_ = now;
+    profile_window_seconds_ = seconds;
+}
+
+void Ps2App::panel_profiler() {
+    ImGui::SetNextWindowSize(ImVec2(440.0f, 360.0f), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("PS2 Performance Profiler", &show_profiler_)) {
+        ImGui::End();
+        return;
+    }
+    const auto& d = profile_delta_;
+    const double window = profile_window_seconds_;
+    if (window <= 0.0) {
+        ImGui::TextDisabled("Collecting the first 0.5 s window...");
+        ImGui::End();
+        return;
+    }
+    const auto per_sec = [&](size_t i) {
+        return static_cast<double>(d[i]) / window;
+    };
+    const auto share = [](u64 part, u64 whole) {
+        return whole == 0u ? 0.0
+                           : 100.0 * static_cast<double>(part) /
+                                 static_cast<double>(whole);
+    };
+    const double wall_ns = window * 1e9;
+    const u64 ee_ns = d[kProfRunNs] >= d[kProfIopNs]
+                          ? d[kProfRunNs] - d[kProfIopNs] : 0u;
+
+    ImGui::Text("Host time (last %.2f s window)", window);
+    ImGui::BulletText("Emulation (run_ee): %.1f%% of wall",
+                      100.0 * static_cast<double>(d[kProfRunNs]) / wall_ns);
+    ImGui::BulletText("  EE + devices: %.1f%%   IOP catch-up: %.1f%%",
+                      share(ee_ns, d[kProfRunNs]),
+                      share(d[kProfIopNs], d[kProfRunNs]));
+    ImGui::BulletText("Emu thread idle (speed limiter, UI lock): %.1f%% of wall",
+                      100.0 - 100.0 * static_cast<double>(d[kProfRunNs]) /
+                                  wall_ns);
+
+    ImGui::Separator();
+    ImGui::Text("EE: %.2f M instr/s", per_sec(kProfEeInstructions) / 1e6);
+    if (system_.ee().dynarec_enabled()) {
+        ImGui::BulletText("Dynarec coverage: %.1f%%",
+                          share(d[kProfDynInstructions],
+                                d[kProfEeInstructions]));
+        ImGui::BulletText("Blocks: %.0f/s, %.1f instr/block",
+                          per_sec(kProfDynBlocks),
+                          d[kProfDynBlocks] == 0u ? 0.0
+                              : static_cast<double>(d[kProfDynInstructions]) /
+                                    static_cast<double>(d[kProfDynBlocks]));
+        ImGui::BulletText("Compiles: %.0f/s   cache flushes: %.0f/s",
+                          per_sec(kProfDynCompiles),
+                          per_sec(kProfDynCacheFlushes));
+        ImGui::BulletText("Guard exits: %.0f/s   code invalidations: %.0f/s",
+                          per_sec(kProfDynGuardExits),
+                          per_sec(kProfDynInvalidationExits));
+    } else {
+        ImGui::TextDisabled("EE dynarec off (cached interpreter).");
+    }
+
+    ImGui::Separator();
+    ImGui::Text("IOP: %.2f M instr/s", per_sec(kProfIopInstructions) / 1e6);
+    ImGui::BulletText("Native coverage: %.1f%%",
+                      share(d[kProfIopNativeInstructions],
+                            d[kProfIopInstructions]));
+    ImGui::BulletText("Native blocks: %.0f/s",
+                      per_sec(kProfIopNativeBlocks));
+    ImGui::End();
+}
+
 void Ps2App::update_emulation() {
     if (!emulation_running_ ||
         !system_.bios_started() ||
@@ -2493,7 +2598,9 @@ void Ps2App::update_emulation() {
         speed_sample_instructions_ = instructions;
         speed_sample_fields_ = fields;
         speed_sample_time_ = sample_time;
+        sample_profiler(sample_seconds);
     }
+    system_.host_profile.enabled = show_profiler_;
 
     if (system_.iop_halted()) {
         status_message_ =

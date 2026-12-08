@@ -61,6 +61,7 @@ public:
     // across an interval it has proven event-free.
     u32 run_native_quiet(u32 maximum_instructions);
     [[nodiscard]] u64 jit_native_blocks() const;
+    [[nodiscard]] u64 jit_native_instructions() const;
 
     [[nodiscard]] const IopCpuState& state() const { return state_; }
     [[nodiscard]] IopCpuState& state() { return state_; }
