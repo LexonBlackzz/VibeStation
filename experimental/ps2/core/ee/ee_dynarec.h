@@ -94,6 +94,9 @@ public:
         return register_cache_flushes_;
     }
     [[nodiscard]] u64 cache_flushes() const { return cache_flushes_; }
+    [[nodiscard]] u64 revalidated_blocks() const {
+        return revalidated_blocks_;
+    }
     [[nodiscard]] u64 fused_static_jumps() const {
         return fused_static_jumps_;
     }
@@ -135,6 +138,9 @@ private:
         std::array<u32, 4> source_pages{};
         std::array<u32, 4> source_generations{};
         u8 source_page_count = 0;
+        // (physical, word) pairs of every compiled instruction, at this
+        // index in source_words_ (instruction_count pairs).
+        u32 source_words_offset = 0;
         std::array<SideExit, 8> side_exits{};
         u8 side_exit_count = 0;
         u32 fastmem_loads = 0;
@@ -207,6 +213,7 @@ private:
     InterpreterFallback interpreter_fallback_ = nullptr;
     void* interpreter_context_ = nullptr;
     std::vector<CodePage> code_pages_;
+    std::vector<u32> source_words_;
 
     u64 compiled_blocks_ = 0;
     u64 executed_blocks_ = 0;
@@ -221,6 +228,7 @@ private:
     u64 register_cache_hits_ = 0;
     u64 register_cache_flushes_ = 0;
     u64 cache_flushes_ = 0;
+    u64 revalidated_blocks_ = 0;
     u64 fused_static_jumps_ = 0;
     u64 fused_conditional_branches_ = 0;
     u64 conditional_side_exits_ = 0;

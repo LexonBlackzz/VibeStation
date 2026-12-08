@@ -5658,6 +5658,58 @@ bool test_ee_second_gen_dynarec() {
             same_page.ram().page_generation(pc) == same_page_generation &&
             same_page.ee().dynarec().code_invalidation_exits() == 0u,
             "EE second-gen data store beside code invalidated it") && ok;
+
+        // A data store inside the code's own region bumps the generation;
+        // the block must be reused while its words are unchanged and
+        // recompiled once a word really changes.
+        auto reuse_storage = std::make_unique<ps2::Ps2System>();
+        auto& reuse = *reuse_storage;
+        const auto addiu_r3 = [](ps2::u32 imm) {
+            return (0x09u << 26) | (3u << 21) | (3u << 16) | imm;
+        };
+        ok = expect(
+            reuse.bus().write32(pc, addiu_r3(1u)) &&
+            reuse.bus().write32(pc + 4u, addiu_r3(1u)) &&
+            reuse.bus().write32(pc + 8u, 0x0000000Cu),
+            "EE dynarec revalidation code setup failed") && ok;
+        reuse.ee().reset(pc);
+        reuse.ee().set_dynarec_enabled(true);
+        const auto run_reuse = [&] {
+            reuse.ee().state().pc = pc;
+            reuse.ee().state().next_pc = pc + 4u;
+            reuse.ee().state().gpr[3].lo = 0u;
+            return reuse.ee().run_dynarec(
+                32u,
+                reuse.ram().data(),
+                reuse.ram().page_generation_data(),
+                reuse.ram().code_page_tracked_data());
+        };
+        const auto& reuse_dynarec = reuse.ee().dynarec();
+        ok = expect(
+            run_reuse().retired == 2u &&
+            reuse.ee().state().gpr[3].lo == 2u &&
+            reuse_dynarec.compiled_blocks() == 1u,
+            "EE dynarec revalidation first run failed") && ok;
+
+        const ps2::u32 before_store = reuse.ram().page_generation(pc);
+        ok = expect(
+            reuse.bus().write32(pc + 0x10u, 0xDEADBEEFu) &&
+            reuse.ram().page_generation(pc) != before_store,
+            "EE dynarec revalidation data store did not bump") && ok;
+        ok = expect(
+            run_reuse().retired == 2u &&
+            reuse.ee().state().gpr[3].lo == 2u &&
+            reuse_dynarec.compiled_blocks() == 1u &&
+            reuse_dynarec.revalidated_blocks() == 1u,
+            "EE dynarec block with unchanged words was not reused") && ok;
+
+        ok = expect(reuse.bus().write32(pc, addiu_r3(5u)),
+                    "EE dynarec revalidation code store failed") && ok;
+        ok = expect(
+            run_reuse().retired == 2u &&
+            reuse.ee().state().gpr[3].lo == 6u &&
+            reuse_dynarec.compiled_blocks() == 2u,
+            "EE dynarec block with changed words was not recompiled") && ok;
     }
 
     // EE-specific 128-bit, FPU and VU RAM transfers stay in fastmem.

@@ -2651,6 +2651,7 @@ void EeDynarec::release_code_cache() {
     }
 #endif
     code_pages_.clear();
+    source_words_.clear();
     // Stale links may still point at released blocks; clearing them makes
     // link validation fail instead of reaching freed code.
     std::fill(blocks_.begin(), blocks_.begin() + block_count_, Block{});
@@ -2675,6 +2676,7 @@ void EeDynarec::clear() {
     register_cache_hits_ = 0;
     register_cache_flushes_ = 0;
     cache_flushes_ = 0;
+    revalidated_blocks_ = 0;
     fused_static_jumps_ = 0;
     fused_conditional_branches_ = 0;
     conditional_side_exits_ = 0;
@@ -2735,6 +2737,39 @@ EeDynarec::Block* EeDynarec::lookup_or_compile(
     }
     if (cached_pages_valid) {
         return existing;
+    }
+
+    // A source page's generation also moves on data stores that leave the
+    // code alone. Emitted code depends only on the compiled words (and
+    // the key), so a block whose words all still match is exact: adopt
+    // the current generations instead of recompiling.
+    if (existing != nullptr &&
+        existing->function != nullptr &&
+        existing->instruction_count != 0u) {
+        const u32* source =
+            source_words_.data() + existing->source_words_offset;
+        bool unchanged = true;
+        for (u32 i = 0u; i < existing->instruction_count; ++i) {
+            if (read_word(ram_data, source[i * 2u]) !=
+                source[i * 2u + 1u]) {
+                unchanged = false;
+                break;
+            }
+        }
+        if (unchanged) {
+            for (u32 i = 0u; i < existing->instruction_count; ++i) {
+                const u32 physical_word = source[i * 2u];
+                code_page_tracked[physical_word / kPageSize] |=
+                    EeRam::code_region_bit(physical_word);
+            }
+            existing->page_generation = generation;
+            for (u32 i = 0u; i < existing->source_page_count; ++i) {
+                existing->source_generations[i] =
+                    page_generations[existing->source_pages[i]];
+            }
+            ++revalidated_blocks_;
+            return existing;
+        }
     }
 
     FailedCompile& failed = failed_compiles_[
@@ -3388,6 +3423,13 @@ EeDynarec::Block* EeDynarec::lookup_or_compile(
         cached.source_pages[i] = cs.code_pages[i];
         cached.source_generations[i] =
             page_generations[cs.code_pages[i]];
+    }
+    cached.source_words_offset =
+        static_cast<u32>(source_words_.size());
+    for (u32 i = 0u; i < cs.count; ++i) {
+        bool source_valid = false;
+        source_words_.push_back(ram_physical(cs.pcs[i], source_valid));
+        source_words_.push_back(cs.words[i]);
     }
     cached.side_exit_count =
         static_cast<u8>(cs.fused_conditional_count);

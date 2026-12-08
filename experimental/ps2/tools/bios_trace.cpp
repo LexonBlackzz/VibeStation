@@ -1961,6 +1961,7 @@ int main(int argc, char** argv) {
     const auto& dynarec = system.ee().dynarec();
     std::cout
         << "EE_DYNAREC_BLOCKS_COMPILED=" << dynarec.compiled_blocks()
+        << " EE_DYNAREC_BLOCKS_REVALIDATED=" << dynarec.revalidated_blocks()
         << " EE_DYNAREC_BLOCKS_EXECUTED=" << dynarec.executed_blocks()
         << " EE_DYNAREC_INSTRUCTIONS=" << dynarec.executed_instructions()
         << " EE_DYNAREC_LINK_HITS=" << dynarec.link_hits()
