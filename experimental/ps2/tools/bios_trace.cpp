@@ -1,3 +1,4 @@
+#include "core/iop/iop_jit.h"
 #include "core/ps2_system.h"
 
 #include <array>
@@ -1693,6 +1694,13 @@ int main(int argc, char** argv) {
             << " IOP_INSTR=" << iop.instructions_executed
             << " IOP_NATIVE_BLOCKS=" << system.iop().jit_native_blocks()
             << '\n';
+        const ps2::IopJit& jit = system.iop().jit();
+        std::cout << "IOP_JIT_STATS COMPILED=" << jit.block_compiled_count()
+                  << " REVALIDATED=" << jit.revalidated_count()
+                  << " NATIVE_INSTR=" << jit.instruction_count()
+                  << " GUARD_EXITS=" << jit.guard_exit_count()
+                  << " CODE_STORE_EXITS=" << jit.code_store_exit_count()
+                  << '\n';
     }
     if (profile) {
         if (first_visible_reported) {

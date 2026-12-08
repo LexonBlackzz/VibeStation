@@ -574,6 +574,7 @@ void Ps2System::advance_iop_for_ee_cycles(u64 cycles, std::string& error) {
         // them only across an interval the bus proves event-free, then
         // repay the exact retired count in one tick.
         if (iop_native_ && i + 1u < steps &&
+            iop_.native_entry_possible() &&
             !sif_dma_.iop_completion_pending() &&
             !iop_bus_.interrupt_pending()) {
             u64 native_budget = std::min<u64>(steps - i, 256u);

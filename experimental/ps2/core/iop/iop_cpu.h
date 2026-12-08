@@ -61,7 +61,14 @@ public:
     // across an interval it has proven event-free.
     u32 run_native_quiet(u32 maximum_instructions);
     [[nodiscard]] u64 jit_native_blocks() const;
+    // IopJit::run's own entry precondition, cheap enough to test before
+    // the caller proves an event-free interval.
+    [[nodiscard]] bool native_entry_possible() const {
+        return !halted_ && !pending_load_.valid && !next_load_.valid &&
+               !next_is_delay_slot_;
+    }
     [[nodiscard]] u64 jit_native_instructions() const;
+    [[nodiscard]] const IopJit& jit() const { return *jit_; }
 
     [[nodiscard]] const IopCpuState& state() const { return state_; }
     [[nodiscard]] IopCpuState& state() { return state_; }

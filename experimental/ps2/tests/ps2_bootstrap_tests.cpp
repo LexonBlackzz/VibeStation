@@ -1,3 +1,4 @@
+#include "core/iop/iop_jit.h"
 #include "core/ps2_system.h"
 
 #include <bit>
@@ -4441,6 +4442,59 @@ bool test_iop_native_overflow_guard() {
     return ok;
 }
 
+// A data store to a code page bumps its generation; the block must be
+// reused without recompiling while its words are unchanged, and recompiled
+// once a word really changes.
+bool test_iop_native_revalidates_unchanged_code() {
+    constexpr ps2::u32 pc = 0x1800u;
+    const auto addiu_r1 = [](ps2::u32 imm) {
+        return (0x09u << 26) | (1u << 21) | (1u << 16) | imm;
+    };
+    auto storage = std::make_unique<ps2::Ps2System>();
+    auto& system = *storage;
+    bool ok = expect(
+        system.iop_ram().write32(pc, addiu_r1(1u)) &&
+        system.iop_ram().write32(pc + 4u, addiu_r1(1u)),
+        "IOP revalidation code setup failed");
+    system.iop().reset(pc);
+    const auto run_from_start = [&] {
+        auto& s = system.iop().state();
+        s.pc = pc;
+        s.next_pc = pc + 4u;
+        s.gpr[1] = 0u;
+        const ps2::u32 retired = system.iop().run_native_quiet(2u);
+        system.iop_bus().tick(retired);
+        return retired;
+    };
+    const auto& jit = system.iop().jit();
+
+#if defined(_M_X64) || defined(__x86_64__)
+    ok = expect(run_from_start() == 2u &&
+                system.iop().state().gpr[1] == 2u &&
+                jit.block_compiled_count() == 1u,
+                "IOP revalidation first run failed") && ok;
+
+    ok = expect(system.iop_ram().write32(pc + 0x700u, 0xDEADBEEFu),
+                "IOP revalidation data store failed") && ok;
+    ok = expect(run_from_start() == 2u &&
+                system.iop().state().gpr[1] == 2u &&
+                jit.block_compiled_count() == 1u &&
+                jit.revalidated_count() == 1u,
+                "IOP block with unchanged words was not reused") && ok;
+
+    ok = expect(system.iop_ram().write32(pc, addiu_r1(5u)),
+                "IOP revalidation code store failed") && ok;
+    ok = expect(run_from_start() == 2u &&
+                system.iop().state().gpr[1] == 6u &&
+                jit.block_compiled_count() == 2u,
+                "IOP block with changed words was not recompiled") && ok;
+#else
+    (void)run_from_start;
+    (void)jit;
+#endif
+    return ok;
+}
+
 bool test_iop_native_cross_page_chain() {
     constexpr ps2::u32 pc = 0x00001FF0u;
     const std::array<ps2::u32, 7> code = {
@@ -7654,6 +7708,7 @@ int main(int argc, char** argv) {
     ok = test_iop_native_cop_load_delay_and_div() && ok;
     ok = test_iop_native_overflow_guard() && ok;
     ok = test_iop_native_cross_page_chain() && ok;
+    ok = test_iop_native_revalidates_unchanged_code() && ok;
     ok = test_ee_second_gen_dynarec() && ok;
     ok = test_ee_native_linear_block() && ok;
     ok = test_ee_native_extended_integer_block() && ok;

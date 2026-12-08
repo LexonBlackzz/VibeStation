@@ -43,6 +43,9 @@ public:
     [[nodiscard]] u64 code_store_exit_count() const {
         return code_store_exit_count_;
     }
+    [[nodiscard]] u64 revalidated_count() const {
+        return revalidated_count_;
+    }
     [[nodiscard]] u64 cache_flush_count() const {
         return cache_flush_count_;
     }
@@ -88,6 +91,7 @@ private:
     u64 guard_exit_count_ = 0;
     u64 code_store_exit_count_ = 0;
     u64 cache_flush_count_ = 0;
+    u64 revalidated_count_ = 0;
 };
 
 } // namespace ps2

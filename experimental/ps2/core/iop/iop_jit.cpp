@@ -1056,6 +1056,7 @@ void IopJit::clear() {
     guard_exit_count_ = 0u;
     code_store_exit_count_ = 0u;
     cache_flush_count_ = 0u;
+    revalidated_count_ = 0u;
 }
 
 IopJit::BlockFunction IopJit::compile_block(
@@ -1166,12 +1167,26 @@ u32 IopJit::run(IopCpu& cpu, u32 maximum_instructions) {
     bool stored = false;
 
     while (retired_total < maximum_instructions) {
-        const u32 hash =
-            (current_pc >> 2u) * 2654435761u ^
-            generation * 2246822519u;
+        const u32 hash = (current_pc >> 2u) * 2654435761u;
         const std::size_t index =
             (static_cast<std::size_t>(hash) * entries_.size()) >> 32u;
         BlockEntry& entry = entries_[index];
+
+        // Data stores to a tracked code page bump its generation without
+        // touching the code. A block whose source words are unchanged is
+        // still exact: emitted code depends on its words and code page only.
+        if (entry.known && entry.pc == current_pc &&
+            entry.generation != generation && ram_code &&
+            entry.instruction_count != 0u) {
+            const u32 offset = IopBus::to_physical(current_pc) &
+                               static_cast<u32>(IopRam::kSize - 1u);
+            if (std::memcmp(cpu.bus_.jit_ram_data() + offset,
+                            entry.words.data(),
+                            entry.instruction_count * 4u) == 0) {
+                entry.generation = generation;
+                ++revalidated_count_;
+            }
+        }
 
         if (!entry.known ||
             entry.pc != current_pc ||
