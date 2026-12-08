@@ -823,6 +823,20 @@ void System::reset() {
     }
 }
 
+void System::warm_reset() {
+    const std::vector<u8> ram(ram_.data(), ram_.data() + psx::RAM_MAX_SIZE);
+    const std::vector<u8> scratch(ram_.scratch_data(),
+                                  ram_.scratch_data() + psx::SCRATCHPAD_SIZE);
+    const std::vector<u16> vram(gpu_.vram(),
+                                gpu_.vram() + psx::VRAM_WIDTH * psx::VRAM_HEIGHT);
+    const std::vector<u8> spu_ram(spu_.spu_ram_data(), spu_.spu_ram_data() + 512 * 1024);
+    reset();
+    std::copy(ram.begin(), ram.end(), ram_.data());
+    std::copy(scratch.begin(), scratch.end(), ram_.scratch_data());
+    std::copy(vram.begin(), vram.end(), gpu_.vram_mut_data());
+    std::copy(spu_ram.begin(), spu_ram.end(), spu_.spu_ram_mut_data());
+}
+
 void System::shutdown() {
     sio_.shutdown();
     spu_.shutdown();

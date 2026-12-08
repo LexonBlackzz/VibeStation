@@ -808,7 +808,7 @@ void App::draw_gameplay_toolbar(
         x,
         system_->bios_loaded(),
         false,
-        "Restart emulation");
+        "Restart emulation\nShift+click: press Reset, keep memory");
     if (restart.clicked) {
         play_ui_open_sound();
 
@@ -821,7 +821,10 @@ void App::draw_gameplay_toolbar(
             system_->disc_loaded() ||
             !game_bin_path_.empty() ||
             !game_cue_path_.empty();
-        if (has_disc) {
+        if (ImGui::GetIO().KeyShift && has_started_emulation_) {
+            warm_reset_from_ui();
+        }
+        else if (has_disc) {
             boot_disc_from_ui();
         }
         else {

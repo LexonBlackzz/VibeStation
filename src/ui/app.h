@@ -380,6 +380,7 @@ private:
 		std::string& cue_path, std::string& error) const;
 	void refresh_game_library();
 	bool load_disc_from_ui(const std::string& bin_path, const std::string& cue_path);
+	void warm_reset_from_ui();
 	bool start_bios_from_ui();
 	bool boot_disc_from_ui();
 	bool start_configured_input_movie();

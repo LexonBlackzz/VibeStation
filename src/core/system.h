@@ -308,6 +308,9 @@ public:
   void notify_disc_inserted() { cdrom_.notify_disc_inserted(); }
   bool boot_disc(bool direct_boot = false);
   void reset();
+  // Like the console's Reset button: devices restart, but main RAM, scratchpad,
+  // VRAM and SPU RAM keep what the last program left there.
+  void warm_reset();
   void shutdown();
 
   // Emulation control

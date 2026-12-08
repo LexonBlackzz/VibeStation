@@ -1630,6 +1630,18 @@ void App::apply_memory_card_settings(bool save_config) {
     }
 }
 
+// The console's Reset button: RAM, VRAM and SPU RAM keep what the last program
+// left there (opt-in; e.g. Fearful Harmony needs it). The inserted disc stays.
+void App::warm_reset_from_ui() {
+    emu_runner_.pause_and_wait_idle();
+    stop_all_corruption();
+    session_suspended_ = false;
+    system_->warm_reset();
+    has_started_emulation_ = true;
+    emu_runner_.set_running(true);
+    status_message_ = "Reset pressed: RAM, VRAM and SPU RAM kept";
+}
+
 bool App::load_disc_from_ui(const std::string& bin_path,
     const std::string& cue_path) {
     const std::string disc_label =
