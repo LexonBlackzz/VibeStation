@@ -2,6 +2,7 @@
 
 #include "common/types.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <span>
@@ -55,8 +56,55 @@ public:
     [[nodiscard]] u32 page_generation(u32 offset) const {
         return page_generation_[offset / kPageSize];
     }
+
+    // code_page_tracked_ holds one bit per 512-byte region of each page;
+    // a write bumps the page generation only if it touches a region that
+    // holds translated code, so data next to code does not invalidate it.
+    static constexpr u32 kCodeRegionShift = 9u;
+    [[nodiscard]] static u8 code_region_bit(u32 offset) {
+        return static_cast<u8>(
+            1u << ((offset >> kCodeRegionShift) & 7u));
+    }
+    // Region bits of [page_offset, page_offset + width) within one page.
+    [[nodiscard]] static u8 code_region_bits(
+        u32 page_offset, std::size_t width) {
+        const u32 last = static_cast<u32>(std::min<std::size_t>(
+            kPageSize - 1u, page_offset + width - 1u));
+        const u32 first_region = page_offset >> kCodeRegionShift;
+        const u32 last_region = last >> kCodeRegionShift;
+        return static_cast<u8>(
+            ((2u << last_region) - 1u) & ~((1u << first_region) - 1u));
+    }
+    // Shared by EeRam writes and the interpreter's direct RAM stores.
+    static void note_store(u32* page_generations, const u8* tracked,
+                           u32 offset, std::size_t width) {
+        if (width == 0u) return;
+        const std::size_t end = static_cast<std::size_t>(offset) + width;
+        for (std::size_t at = offset; at < end;) {
+            const u32 page = static_cast<u32>(at / kPageSize);
+            const u32 page_offset = static_cast<u32>(at % kPageSize);
+            const std::size_t chunk =
+                std::min<std::size_t>(end - at, kPageSize - page_offset);
+            if ((tracked[page] & code_region_bits(page_offset, chunk)) != 0u) {
+                ++page_generations[page];
+            }
+            at += chunk;
+        }
+    }
+    void track_code_range(u32 offset, std::size_t width) {
+        const std::size_t end = static_cast<std::size_t>(offset) + width;
+        for (std::size_t at = offset; at < end;) {
+            const u32 page_offset = static_cast<u32>(at % kPageSize);
+            const std::size_t chunk =
+                std::min<std::size_t>(end - at, kPageSize - page_offset);
+            code_page_tracked_[at / kPageSize] |=
+                code_region_bits(page_offset, chunk);
+            at += chunk;
+        }
+    }
+    // Whole page: every region holds code.
     void track_code_page(u32 offset) {
-        code_page_tracked_[offset / kPageSize] = 1u;
+        code_page_tracked_[offset / kPageSize] = 0xFFu;
     }
 
 private:

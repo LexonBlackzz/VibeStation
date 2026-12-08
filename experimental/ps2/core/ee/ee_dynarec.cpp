@@ -1428,6 +1428,23 @@ void emit_fastmem_address(
     }
 }
 
+// RAX = physical RAM address of a store, RDX = that page's region bits
+// (EeRam::code_page_tracked_data). Sets ZF when the store's 512-byte region
+// holds no translated code; the caller branches on it first. Clobbers RCX
+// and RDX: emit_page_index() puts the page index back in RCX afterwards.
+void emit_code_region_test(Emitter& out) {
+    out.mov_rr32(RCX, RAX);
+    out.shift_imm32(RCX, 5u, EeRam::kCodeRegionShift); // SHR ECX,9
+    out.and_r32_imm32(RCX, 7u);
+    out.shift_cl32(RDX, 5u); // SHR EDX,CL
+    out.and_r32_imm32(RDX, 1u); // sets ZF
+}
+
+void emit_page_index(Emitter& out) {
+    out.mov_rr32(RCX, RAX);
+    out.shift_imm32(RCX, 5u, 12u); // SHR ECX,12
+}
+
 void emit_store_generation_barrier(
     Emitter& out,
     const std::array<u32, 4>& code_pages,
@@ -1442,8 +1459,9 @@ void emit_store_generation_barrier(
     out.shift_imm32(RCX, 5u, 12u); // SHR ECX,12
 
     out.loadzx8_indexed(RDX, R11, RCX);
-    out.test_rr64(RDX, RDX);
+    emit_code_region_test(out);
     const std::size_t untracked = out.jcc32(0x4u); // JE
+    emit_page_index(out);
 
     out.add_mem32_index_imm8(
         R10, RCX, 2u, generation_increment);
@@ -1588,8 +1606,9 @@ void emit_delay_slot_memory_precheck(CompileState& cs, u32 branch_index) {
         out.mov_rr32(RCX, RAX);
         out.shift_imm32(RCX, 5u, 12u); // SHR ECX,12
         out.loadzx8_indexed(RDX, R11, RCX);
-        out.test_rr64(RDX, RDX);
+        emit_code_region_test(out);
         const std::size_t untracked = out.jcc32(0x4u); // JE
+        emit_page_index(out);
         for (u32 i = 0u; i < cs.code_page_count; ++i) {
             out.cmp_r32_imm32(RCX, cs.code_pages[i]);
             fail.push_back(out.jcc32(0x4u)); // JE
@@ -2691,7 +2710,7 @@ EeDynarec::Block* EeDynarec::lookup_or_compile(
     if (!valid || (physical & 3u) != 0u) return nullptr;
 
     const u32 page = physical / kPageSize;
-    code_page_tracked[page] = 1u;
+    code_page_tracked[page] |= EeRam::code_region_bit(physical);
     const u32 generation = page_generations[page];
     const u32 compile_budget =
         compile_budget_for_limit(compile_limit);
@@ -2786,6 +2805,8 @@ EeDynarec::Block* EeDynarec::lookup_or_compile(
     };
     auto ensure_code_page = [&](u32 physical_address) {
         const u32 candidate = physical_address / kPageSize;
+        code_page_tracked[candidate] |=
+            EeRam::code_region_bit(physical_address);
         for (u32 i = 0u; i < cs.code_page_count; ++i) {
             if (cs.code_pages[i] == candidate) return true;
         }
@@ -2793,7 +2814,6 @@ EeDynarec::Block* EeDynarec::lookup_or_compile(
             return false;
         }
         cs.code_pages[cs.code_page_count++] = candidate;
-        code_page_tracked[candidate] = 1u;
         return true;
     };
 

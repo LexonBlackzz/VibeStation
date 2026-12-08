@@ -5574,6 +5574,36 @@ bool test_ee_second_gen_dynarec() {
             selfmod.ee().state().pc == pc + 4u &&
             selfmod.ee().dynarec().code_invalidation_exits() != 0u,
             "EE second-gen self-modifying store did not exit") && ok;
+
+        // The same store into another 512-byte region of the code's page is
+        // plain data: no self-modify exit, no generation bump.
+        auto same_page_storage = std::make_unique<ps2::Ps2System>();
+        auto& same_page = *same_page_storage;
+        for (ps2::u32 i = 0u; i < 3u; ++i) {
+            ok = expect(
+                same_page.bus().write32(pc + i * 4u, self_code[i]),
+                "EE dynarec same-page data code setup failed") && ok;
+        }
+        same_page.ee().reset(pc);
+        same_page.ee().state().gpr[1].lo = pc + 0x800u;
+        same_page.ee().state().gpr[2].lo = 0xCAFEBABEu;
+        same_page.ee().set_dynarec_enabled(true);
+        const ps2::u32 same_page_generation =
+            same_page.ram().page_generation(pc);
+        const auto same_page_result = same_page.ee().run_dynarec(
+            32u,
+            same_page.ram().data(),
+            same_page.ram().page_generation_data(),
+            same_page.ram().code_page_tracked_data());
+        ps2::u32 same_page_value = 0u;
+        ok = expect(
+            same_page_result.retired >= 2u &&
+            same_page.ram().read32(pc + 0x800u, same_page_value) &&
+            same_page_value == 0xCAFEBABEu &&
+            same_page.ee().state().gpr[3].lo == 3u &&
+            same_page.ram().page_generation(pc) == same_page_generation &&
+            same_page.ee().dynarec().code_invalidation_exits() == 0u,
+            "EE second-gen data store beside code invalidated it") && ok;
     }
 
     // EE-specific 128-bit, FPU and VU RAM transfers stay in fastmem.
@@ -7457,19 +7487,29 @@ bool test_ee_ram_page_generation() {
     constexpr ps2::u32 page0 = 0x1000u;
     constexpr ps2::u32 page1 = 0x2000u;
 
-    system.ram().track_code_page(page0);
-    system.ram().track_code_page(page1);
+    // Code in one 512-byte region: data elsewhere in the page is not code.
+    system.ram().track_code_range(page0 + 0x20u, 32u);
     const ps2::u32 g0 = system.ram().page_generation(page0);
     const ps2::u32 g1 = system.ram().page_generation(page1);
 
     bool ok = expect(
+        system.bus().write32(page0 + 0x600u, 0xCAFEBABEu),
+        "EE RAM unrelated-region write setup failed");
+    ok = expect(
+        system.ram().page_generation(page0) == g0,
+        "EE RAM data write beside code invalidated it") && ok;
+
+    ok = expect(
         system.bus().write32(page0 + 0x20u, 0x12345678u),
-        "EE RAM generation write setup failed");
+        "EE RAM generation write setup failed") && ok;
     ok = expect(
         system.ram().page_generation(page0) == g0 + 1u &&
         system.ram().page_generation(page1) == g1,
         "EE RAM page generation changed the wrong page") && ok;
 
+    // A write across the page edge bumps both pages when both touched
+    // regions hold code.
+    system.ram().track_code_range(page1 - 8u, 16u);
     const ps2::u32 g0_cross = system.ram().page_generation(page0);
     const ps2::u32 g1_cross = system.ram().page_generation(page1);
     ok = expect(

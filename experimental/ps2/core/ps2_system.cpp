@@ -308,7 +308,6 @@ Ps2System::QuietEeBlock* Ps2System::quiet_ee_block(u32 pc) {
     if (physical >= EeRam::kSize) return nullptr;
 
     const u32 page_offset = physical & (EeRam::kPageSize - 1u);
-    ram_.track_code_page(physical);
     const u32 generation = ram_.page_generation(physical);
     const u64 block_hash =
         static_cast<u64>(pc >> 2) * 11400714819323198485ull;
@@ -327,7 +326,6 @@ Ps2System::QuietEeBlock* Ps2System::quiet_ee_block(u32 pc) {
 
     block = {};
     block.pc = pc;
-    block.page_generation = generation;
 
     const u32 instructions_left_in_page =
         (EeRam::kPageSize - page_offset) / 4u;
@@ -380,6 +378,12 @@ Ps2System::QuietEeBlock* Ps2System::quiet_ee_block(u32 pc) {
     }
 
     if (block.count == 0u) return nullptr;
+
+    // Track only the 512-byte regions this block was built from. Tracking
+    // never bumps the generation, so it is read afterwards.
+    ram_.track_code_range(
+        physical, static_cast<std::size_t>(block.count) * sizeof(u32));
+    block.page_generation = ram_.page_generation(physical);
     ++quiet_block_compiles_;
     return &block;
 }
@@ -1583,7 +1587,8 @@ u64 Ps2System::try_run_quiet_ee_batch(
                     nullptr,
                     ram_.data(),
                     ram_.data(),
-                    ram_.page_generation_data());
+                    ram_.page_generation_data(),
+                    ram_.code_page_tracked_data());
                 if (trace_retired != 0u) {
                     retired += trace_retired;
                     quiet_block_instructions_ += trace_retired;

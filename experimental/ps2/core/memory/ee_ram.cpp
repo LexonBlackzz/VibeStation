@@ -16,15 +16,8 @@ void EeRam::reset() {
 }
 
 void EeRam::mark_written(u32 offset, std::size_t width) {
-    if (width == 0u) return;
-    const u32 first = offset / kPageSize;
-    const u32 last = static_cast<u32>(
-        (static_cast<std::size_t>(offset) + width - 1u) / kPageSize);
-    for (u32 page = first; page <= last; ++page) {
-        if (code_page_tracked_[page] != 0u) {
-            ++page_generation_[page];
-        }
-    }
+    note_store(page_generation_.data(), code_page_tracked_.data(),
+               offset, width);
 }
 
 bool EeRam::contains(u32 offset, std::size_t width) const {

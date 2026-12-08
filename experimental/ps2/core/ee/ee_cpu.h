@@ -98,7 +98,10 @@ public:
         bool* store_executed = nullptr,
         const u8* instruction_ram = nullptr,
         u8* direct_ram = nullptr,
-        u32* page_generations = nullptr);
+        u32* page_generations = nullptr,
+        // Region-tracked code bits (EeRam::code_page_tracked_data()); null
+        // bumps the generation of every page a store touches.
+        const u8* code_tracked = nullptr);
     u32 run_native_block(
         u32 pc,
         u32 page_generation,

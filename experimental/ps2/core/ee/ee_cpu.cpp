@@ -1,6 +1,7 @@
 #include "core/ee/ee_cpu.h"
 
 #include "core/memory/ee_bus.h"
+#include "core/memory/ee_ram.h"
 #include "core/vu/vu1.h"
 
 #include <algorithm>
@@ -3665,7 +3666,8 @@ u32 EeCpu::run_quiet_fast_prefix(
     bool* store_executed,
     const u8* instruction_ram,
     u8* direct_ram,
-    u32* page_generations) {
+    u32* page_generations,
+    const u8* code_tracked) {
     const bool direct_trace =
         instructions == nullptr && instruction_ram != nullptr;
     if (halted_ ||
@@ -3699,6 +3701,11 @@ u32 EeCpu::run_quiet_fast_prefix(
 
     auto mark_direct_write = [&](u32 physical, u32 width) {
         if (page_generations == nullptr || width == 0u) return;
+        if (code_tracked != nullptr) {
+            EeRam::note_store(
+                page_generations, code_tracked, physical, width);
+            return;
+        }
         const u32 first = physical >> 12;
         const u32 last = (physical + width - 1u) >> 12;
         for (u32 page = first; page <= last; ++page) {
@@ -3878,6 +3885,11 @@ u32 EeCpu::run_quiet_fast_prefix(
             return nullptr;
         };
         auto mark = [&](u32 phys, u32 width) {
+            if (code_tracked != nullptr) {
+                EeRam::note_store(
+                    page_generations, code_tracked, phys, width);
+                return;
+            }
             const u32 last = (phys + width - 1u) >> 12;
             for (u32 page = phys >> 12; page <= last; ++page) {
                 ++page_generations[page];
