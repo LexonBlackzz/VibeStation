@@ -1,12 +1,16 @@
 #include "platform/scheduler_self_test.h"
 
+#include "core/cd_subq_replacement.h"
 #include "core/system.h"
 #include "core/types.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -676,6 +680,193 @@ void test_snapshot_determinism(const std::string &bios_path) {
   report("snapshot_determinism", same);
 }
 
+
+// ── LibCrypt .sbi/.lsd ─────────────────────────────────────────────────
+
+std::filesystem::path libcrypt_temp_dir() {
+  std::filesystem::path dir =
+      std::filesystem::temp_directory_path() / "vibestation_libcrypt_test";
+  std::filesystem::create_directories(dir);
+  return dir;
+}
+
+void write_bytes(const std::filesystem::path &p, const std::vector<u8> &bytes) {
+  std::ofstream f(p, std::ios::binary | std::ios::trunc);
+  f.write(reinterpret_cast<const char *>(bytes.data()),
+          static_cast<std::streamsize>(bytes.size()));
+}
+
+u8 test_bcd(int v) { return static_cast<u8>(((v / 10) << 4) | (v % 10)); }
+
+// Absolute MSF (BCD) of disc LBA `lba` (+150 pregap).
+std::array<u8, 3> test_abs_msf(int lba) {
+  const int f = lba + 150;
+  return {test_bcd(f / 4500), test_bcd((f / 75) % 60), test_bcd(f % 75)};
+}
+
+std::vector<u8> sbi_bytes(std::initializer_list<int> lbas, u8 type = 1) {
+  std::vector<u8> v = {'S', 'B', 'I', 0};
+  for (int lba : lbas) {
+    const auto m = test_abs_msf(lba);
+    v.insert(v.end(), {m[0], m[1], m[2], type});
+    v.insert(v.end(), 10, 0x11);
+  }
+  return v;
+}
+
+std::vector<u8> lsd_entry(int lba, bool good_crc) {
+  const auto m = test_abs_msf(lba);
+  std::vector<u8> e = {m[0], m[1], m[2], 0x01, 0x01, 0x01, 0x00, 0x02,
+                       0x31, 0x00, 0x01, 0x02, 0x03, 0x00, 0x00};
+  // CRC-16/CCITT (init 0, inverted) over q[0..9] = e[3..12].
+  u16 crc = 0;
+  for (int i = 3; i < 13; ++i) {
+    crc ^= static_cast<u16>(e[i]) << 8;
+    for (int b = 0; b < 8; ++b) {
+      crc = (crc & 0x8000u) ? static_cast<u16>((crc << 1) ^ 0x1021u)
+                            : static_cast<u16>(crc << 1);
+    }
+  }
+  crc = static_cast<u16>(~crc);
+  e[13] = static_cast<u8>(crc >> 8) ^ (good_crc ? 0 : 0xFF);
+  e[14] = static_cast<u8>(crc & 0xFF);
+  return e;
+}
+
+void test_libcrypt_sbi_parse() {
+  const auto dir = libcrypt_temp_dir();
+  const auto path = (dir / "parse.sbi").string();
+  CdSubqReplacement r;
+
+  write_bytes(path, sbi_bytes({0, 1234}));
+  bool ok = load_sbi(path, &r) && r.invalid_lbas.size() == 2 &&
+            r.invalid_lbas.count(0) && r.invalid_lbas.count(1234) &&
+            r.overrides.empty();
+  // MSF 00:02:00 must be LBA 0.
+  report("libcrypt_sbi_valid", ok);
+
+  auto bad = sbi_bytes({5});
+  bad[0] = 'X';
+  write_bytes(path, bad);
+  report("libcrypt_sbi_bad_header", !load_sbi(path, &r) && r.empty());
+
+  bad = sbi_bytes({5});
+  bad.pop_back();
+  write_bytes(path, bad);
+  report("libcrypt_sbi_truncated", !load_sbi(path, &r) && r.empty());
+
+  write_bytes(path, sbi_bytes({5}, 2));
+  report("libcrypt_sbi_type2", !load_sbi(path, &r) && r.empty());
+
+  bad = sbi_bytes({5});
+  bad[5] = 0x1A; // non-BCD second
+  write_bytes(path, bad);
+  report("libcrypt_sbi_non_bcd", !load_sbi(path, &r) && r.empty());
+
+  const auto lsd = (dir / "parse.lsd").string();
+  write_bytes(lsd, lsd_entry(40, true));
+  ok = load_lsd(lsd, &r) && r.overrides.count(40) && r.invalid_lbas.empty();
+  report("libcrypt_lsd_valid_crc", ok);
+  write_bytes(lsd, lsd_entry(40, false));
+  ok = load_lsd(lsd, &r) && r.overrides.empty() && r.invalid_lbas.count(40);
+  report("libcrypt_lsd_bad_crc", ok);
+}
+
+// Raw Mode 2 image with `count` sectors (sync + absolute MSF header).
+void write_test_bin(const std::filesystem::path &p, int count) {
+  std::vector<u8> img(static_cast<size_t>(count) * 2352u, 0);
+  for (int i = 0; i < count; ++i) {
+    u8 *s = &img[static_cast<size_t>(i) * 2352u];
+    s[0] = 0;
+    std::fill(s + 1, s + 11, 0xFF);
+    s[11] = 0;
+    const auto m = test_abs_msf(i);
+    s[12] = m[0];
+    s[13] = m[1];
+    s[14] = m[2];
+    s[15] = 2;
+  }
+  write_bytes(p, img);
+}
+
+int test_cd_run_getlocp(const std::filesystem::path &bin, int first_sector,
+                        int sectors_to_read) {
+  auto sys = make_system();
+  if (!sys->load_game(bin.string(), "")) {
+    return -2;
+  }
+  cd_prepare(*sys);
+  auto settle = [&](u64 cycles) {
+    for (u64 done = 0; done < cycles; done += 2000) {
+      tick_clock(*sys, 2000);
+      sync_cd_now(*sys);
+    }
+  };
+  auto ack = [&]() {
+    sys->write8(kCdIndex, 1);
+    sys->write8(kCdReg3, 0x1Fu);
+    sys->write8(kCdIndex, 0);
+  };
+  auto drain = [&]() {
+    sys->write8(kCdIndex, 1);
+    for (int i = 0; i < 16; ++i) {
+      sys->read8(kCdReg1);
+    }
+    sys->write8(kCdIndex, 0);
+  };
+  const auto m = test_abs_msf(first_sector);
+  sys->write8(kCdIndex, 0);
+  for (u8 b : m) {
+    sys->write8(kCdReg2, b);
+  }
+  cd_send_command(*sys, 0x02); // Setloc
+  settle(100000);
+  ack();
+  drain();
+  const u64 base = sys->cdrom().sector_count();
+  cd_send_command(*sys, 0x06); // ReadN
+  for (int guard = 0; guard < 5000 &&
+                      sys->cdrom().sector_count() < base + sectors_to_read;
+       ++guard) {
+    settle(2000);
+    ack();
+    drain();
+  }
+  cd_send_command(*sys, 0x09); // Pause
+  for (int i = 0; i < 300; ++i) {
+    settle(2000);
+    ack();
+    drain();
+  }
+  cd_send_command(*sys, 0x11); // GetlocP
+  settle(20000);
+  sys->write8(kCdIndex, 1);
+  u8 r[8];
+  for (u8 &b : r) {
+    b = sys->read8(kCdReg1);
+  }
+  const auto from_bcd = [](u8 v) { return (v >> 4) * 10 + (v & 15); };
+  return (from_bcd(r[5]) * 60 + from_bcd(r[6])) * 75 + from_bcd(r[7]) - 150;
+}
+
+void test_libcrypt_getlocp_stale() {
+  const auto dir = libcrypt_temp_dir();
+  const auto bin = dir / "drive.bin";
+  const auto sbi = dir / "drive.sbi";
+  write_test_bin(bin, 64);
+  std::filesystem::remove(sbi);
+  const int plain = test_cd_run_getlocp(bin, 29, 2);
+  write_bytes(sbi, sbi_bytes({30}));
+  const int stale = test_cd_run_getlocp(bin, 29, 2);
+  const int after = test_cd_run_getlocp(bin, 29, 3);
+  std::filesystem::remove(sbi);
+  char detail[96];
+  std::snprintf(detail, sizeof(detail), "plain=%d stale=%d after=%d", plain, stale,
+                after);
+  report("libcrypt_getlocp_stale", plain == 30 && stale == 29 && after == 31,
+         detail);
+}
+
 } // namespace
 
 int run_scheduler_self_tests(const std::string &bios_path) {
@@ -695,6 +886,8 @@ int run_scheduler_self_tests(const std::string &bios_path) {
   test_frame_scheduler_exact(CpuExecutionMode::Recompiler,
                              "frame_scheduler_exact_recompiler");
   test_snapshot_determinism(bios_path);
+  test_libcrypt_sbi_parse();
+  test_libcrypt_getlocp_stale();
   std::printf("SCHED_TEST_SUMMARY checks=%d failures=%d\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 2;
 }

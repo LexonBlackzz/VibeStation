@@ -511,6 +511,9 @@ void CdRom::restore_state(const u8*& pos, size_t& remaining) {
   remaining -= last_sector_location_.size();
   { u8 v; read_val(v); last_sector_location_valid_ = v != 0; }
   { s32 v; read_val(v); last_sector_lba_ = v; }
+  // ponytail: latch is not saved; a state taken right after a protected sector
+  // restores the exact position until the next read.
+  last_valid_subq_lba_ = last_sector_lba_;
   { s32 v; read_val(v); active_data_lba_ = v; }
   { u8 v; read_val(v); active_data_realtime_stream_ = v != 0; }
   { u8 v; read_val(v); active_data_stream_header_consumed_ = v != 0; }

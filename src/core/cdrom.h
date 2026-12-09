@@ -1,4 +1,5 @@
 #pragma once
+#include "cd_subq_replacement.h"
 #include "grim_disc.h"
 #include "types.h"
 #include <array>
@@ -209,6 +210,11 @@ private:
   std::array<u8, 8> last_sector_location_ = {};
   bool last_sector_location_valid_ = false;
   int last_sector_lba_ = -1;
+  // LibCrypt (.sbi/.lsd): sectors with an invalid subchannel-Q CRC. GetlocP
+  // keeps reporting the last sector with a valid Q. Not serialised (disc
+  // metadata, reloaded with the disc); restore_state derives the latch.
+  CdSubqReplacement subq_;
+  int last_valid_subq_lba_ = -1;
   int active_data_lba_ = -1;
   bool active_data_realtime_stream_ = false;
   bool active_data_stream_header_consumed_ = false;

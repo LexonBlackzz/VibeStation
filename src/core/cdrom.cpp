@@ -414,6 +414,7 @@ void CdRom::reset() {
   last_sector_location_ = {};
   last_sector_location_valid_ = false;
   last_sector_lba_ = -1;
+  last_valid_subq_lba_ = -1;
   active_data_lba_ = -1;
   active_data_realtime_stream_ = false;
   active_data_stream_header_consumed_ = false;
@@ -540,6 +541,7 @@ bool CdRom::load_bin_cue(const std::string &bin_path,
   disc_loaded_ = false;
   track_map_valid_ = false;
   resolved_disc_path_.clear();
+  subq_ = {};
   bin_size_ = 0;
 
   std::filesystem::path cue_dir;
@@ -594,6 +596,7 @@ bool CdRom::load_bin_cue(const std::string &bin_path,
   disc_loaded_ = true;
   grim_disc_scanned_ = false; // a new disc gets its own file system scan
   track_map_valid_ = monotonic;
+  load_subq_replacement_for_disc(cue_path, resolved_disc_path_, &subq_);
 
   reset();
   notify_disc_inserted();
@@ -698,6 +701,8 @@ bool CdRom::swap_disc_image(const std::string &bin_path,
   disc_loaded_ = true;
   grim_disc_scanned_ = false; // a new disc gets its own file system scan
   track_map_valid_ = monotonic;
+  load_subq_replacement_for_disc(cue_path, resolved_disc_path_, &subq_);
+  last_valid_subq_lba_ = -1;
 
   // Keep controller configuration (notably IRQ enable) intact for hot-swap,
   // but clear in-flight transfer/decoder state from the previous disc.
@@ -769,6 +774,8 @@ void CdRom::unload_disc() {
   disc_loaded_ = false;
   track_map_valid_ = false;
   resolved_disc_path_.clear();
+  subq_ = {};
+  last_valid_subq_lba_ = -1;
   bin_size_ = 0;
 }
 
@@ -1454,6 +1461,9 @@ bool CdRom::read_sector() {
       !filter_on || (file == filter_file_ && channel == filter_channel_);
 
   last_sector_lba_ = read_lba_;
+  if (!subq_.invalid_lbas.count(read_lba_)) {
+    last_valid_subq_lba_ = read_lba_;
+  }
   if (raw.size() >= 20u) {
     for (size_t i = 0; i < last_sector_location_.size(); ++i) {
       last_sector_location_[i] = raw[12u + i];
@@ -2540,7 +2550,16 @@ void CdRom::cmd_getloc_p() {
     return;
   }
 
-  const int position_lba = last_sector_lba_ >= 0 ? last_sector_lba_ : read_lba_;
+  int position_lba = last_sector_lba_ >= 0 ? last_sector_lba_ : read_lba_;
+  if (!subq_.empty() && last_valid_subq_lba_ >= 0) {
+    position_lba = last_valid_subq_lba_;
+    const auto ov = subq_.overrides.find(position_lba);
+    if (ov != subq_.overrides.end()) {
+      const auto &q = ov->second;
+      enqueue_irq(3, {q[1], q[2], q[3], q[4], q[5], q[7], q[8], q[9]});
+      return;
+    }
+  }
   const CdTrack *track = track_for_lba(position_lba);
   const int abs_lba = std::max(0, position_lba + 150);
   const int track_start = (track != nullptr) ? track->index01_abs_lba : 150;
