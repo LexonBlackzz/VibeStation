@@ -145,6 +145,7 @@ uniform int u_filter;     // bilinear texture filtering
 // Semi-transparency mode blended in one pass (dual-source): 0 B/2+F/2,
 // 1 B+F, 3 B+F/4; -1 when blending is not done this way.
 uniform int u_semi_mode;
+uniform float u_pixel_offset; // 0 for rectangles
 
 noperspective in vec3 v_color;
 in vec2 v_uv;
@@ -211,10 +212,34 @@ Texel decode(ivec2 uv, vec2 sub) {
     return t;
 }
 
+// Where in the texture this fragment looks. The PS1 starts polygons half a
+// texel in and steps from there once per pixel, and the fragments of a pixel lie
+// around its sample point. Without that half, textures sit up to half a texel
+// off, and samples on the edge of a texel fall to either side.
+vec2 texture_position() {
+    if (u_pixel_offset == 0.0) {
+        return v_uv; // rectangles map texels to pixels one to one
+    }
+    vec2 uv = v_uv + 0.5 + 1.0 / 512.0;
+    if (u_scale == 1) {
+        return uv; // every fragment is a sample point
+    }
+    vec2 dx = dFdx(v_uv) * float(u_scale); // texels per PS1 pixel
+    vec2 dy = dFdy(v_uv) * float(u_scale);
+    // Fragments along the edges can lie outside every pixel's sample point. They
+    // must not pick up whatever is next in the texture atlas. The PS1 itself
+    // only shows the texel at the maximum coordinate when it is two pixels wide
+    // or the texture is mirrored.
+    vec2 reaches_last = max(vec2(lessThanEqual(abs(dx) + abs(dy), vec2(0.5))),
+                            vec2(lessThan(dx + dy, vec2(0.0))));
+    return clamp(uv, v_uv_limits.xy,
+                 v_uv_limits.zw + reaches_last + 0.999);
+}
+
 // Bilinear filter over the four nearest texels; transparent texels add no
 // colour, and the result is transparent when they dominate.
-Texel decode_filtered() {
-    vec2 st = v_uv - 0.5;
+Texel decode_filtered(vec2 uv) {
+    vec2 st = uv - 0.5;
     ivec2 base = ivec2(floor(st));
     vec2 f = st - floor(st);
     // Stay inside the primitive's texel range: texture atlases pack
@@ -230,7 +255,7 @@ Texel decode_filtered() {
     w *= vec4(t00.transparent ? 0.0 : 1.0, t10.transparent ? 0.0 : 1.0,
               t01.transparent ? 0.0 : 1.0, t11.transparent ? 0.0 : 1.0);
     float a = w.x + w.y + w.z + w.w;
-    Texel nearest = decode(ivec2(floor(v_uv)), fract(v_uv));
+    Texel nearest = decode(ivec2(floor(uv)), fract(uv));
     Texel t;
     t.semi = nearest.semi;
     float semi_sum = w.x * (t00.semi ? 1.0 : 0.0) + w.y * (t10.semi ? 1.0 : 0.0) +
@@ -253,6 +278,7 @@ vec3 to_15bit(vec3 c8) {
 }
 
 void main() {
+    vec2 uv = texture_position(); // takes derivatives, so before any discard
     if (u_check_mask != 0 &&
         texelFetch(u_color_copy, ivec2(gl_FragCoord.xy), 0).a > 0.5) {
         discard;
@@ -261,8 +287,8 @@ void main() {
     float mask = 0.0;
     float semi = 1.0; // how much of this fragment blends (semi draws)
     if (u_textured != 0) {
-        Texel tx = u_filter != 0 ? decode_filtered()
-                                 : decode(ivec2(floor(v_uv)), fract(v_uv));
+        Texel tx = u_filter != 0 ? decode_filtered(uv)
+                                 : decode(ivec2(floor(uv)), fract(uv));
         if (tx.transparent) {
             discard;
         }
