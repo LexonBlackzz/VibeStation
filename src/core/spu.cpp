@@ -1078,7 +1078,12 @@ u16 Spu::spucnt_effective() const {
 
 bool Spu::dma_request() const {
   const u16 mode = static_cast<u16>((spucnt_effective() >> 4) & 0x3u);
-  return mode == 2u || mode == 3u;
+  return (mode == 2u || mode == 3u) && transfer_busy_cycles_ == 0u;
+}
+
+void Spu::tick_transfer(u32 cycles) {
+  tick_spucnt_mode_delay(cycles);
+  transfer_busy_cycles_ -= std::min(transfer_busy_cycles_, cycles);
 }
 
 void Spu::tick_spucnt_mode_delay(u32 cycles) {
@@ -1095,8 +1100,15 @@ void Spu::tick_spucnt_mode_delay(u32 cycles) {
 
 u32 Spu::cycles_until_event() const {
   // The SPUCNT transfer mode is latched a fixed delay after it is written;
-  // that flips the DMA request line, so it is a scheduler event.
-  return spucnt_mode_delay_cycles_ != 0u ? spucnt_mode_delay_cycles_ : kNoEvent;
+  // that flips the DMA request line, so it is a scheduler event. So is the end
+  // of a block, but only DMA waits for that.
+  const u32 latch =
+      spucnt_mode_delay_cycles_ != 0u ? spucnt_mode_delay_cycles_ : kNoEvent;
+  const bool dma_mode = (spucnt_effective() & 0x0020u) != 0u;
+  const u32 block = dma_mode && transfer_busy_cycles_ != 0u
+                        ? transfer_busy_cycles_
+                        : kNoEvent;
+  return std::min(latch, block);
 }
 
 bool Spu::irq_watch_active() const {
@@ -1561,7 +1573,7 @@ void Spu::dma_write(u32 value) {
   spu_ram_[(transfer_addr_ + 3u) & SPU_RAM_MASK] =
       static_cast<u8>((value >> 24) & 0xFFu);
   transfer_addr_ = (transfer_addr_ + 4u) & static_cast<u32>(SPU_RAM_MASK);
-  transfer_busy_cycles_ = 64;
+  transfer_busy_cycles_ += kTransferCyclesPerWord;
 }
 
 u32 Spu::dma_read() {
@@ -1581,7 +1593,7 @@ u32 Spu::dma_read() {
   value |=
       static_cast<u32>(spu_ram_[(transfer_addr_ + 3u) & SPU_RAM_MASK]) << 24;
   transfer_addr_ = (transfer_addr_ + 4u) & static_cast<u32>(SPU_RAM_MASK);
-  transfer_busy_cycles_ = 64;
+  transfer_busy_cycles_ += kTransferCyclesPerWord;
   return value;
 }
 
@@ -3154,11 +3166,7 @@ void Spu::tick(u32 cycles) {
     start = std::chrono::high_resolution_clock::now();
   }
 
-  tick_spucnt_mode_delay(cycles);
-  if (transfer_busy_cycles_ > 0u) {
-    transfer_busy_cycles_ =
-        (transfer_busy_cycles_ > cycles) ? (transfer_busy_cycles_ - cycles) : 0u;
-  }
+  tick_transfer(cycles);
 
   // sample_accum_ counts CPU cycles toward the next sample (one every 768).
   // Integer arithmetic keeps tick(a) + tick(b) identical to tick(a + b), so

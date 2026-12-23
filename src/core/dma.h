@@ -41,15 +41,7 @@ struct DmaChannel {
     return count == 0 ? 0x10000u : count;
   }
 
-  bool is_active() const {
-    bool en = enabled();
-
-    if (sync_mode() == SyncMode::Immediate) {
-        return en && trigger();
-    }
-
-    return en;
-}
+  bool is_active() const { return enabled(); }
 };
 
 class DmaController {
@@ -148,7 +140,8 @@ private:
   void dma_linked_list(int channel);
   void transfer_complete(int channel);
   bool request_active(int channel) const;
-  u32 dma_ram_tick_cost(u32 word_count) const;
+  // CPU cycles the bus is held while a channel moves `words`.
+  u32 bus_cycles(int channel, u32 words) const;
   u32 slice_words_for_channel(int channel) const;
 
   bool channel_enabled(int ch) const { return (dpcr_ >> (ch * 4 + 3)) & 1; }

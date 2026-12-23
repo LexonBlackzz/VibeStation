@@ -223,11 +223,17 @@ public:
   void dma_write(u32 value);
   u32 dma_read();
   bool dma_request() const;
+  // The transfer unit on its own, for when no sound is generated.
+  void tick_transfer(u32 cycles);
   // True while an SPU IRQ can still be raised autonomously (IRQ9 enabled and
   // not yet flagged): the scheduler then syncs the SPU every sample.
   bool irq_watch_active() const;
   static constexpr u32 kNoEvent = 0xFFFFFFFFu;
-  // Cycles until the SPUCNT DMA-mode latch changes the DMA request line.
+  // CPU cycles the SPU takes to move one word between its FIFO and its RAM.
+  // The console log only bounds it (1638 to 18022 cycles for 256 words).
+  static constexpr u32 kTransferCyclesPerWord = 32u;
+  // Cycles until the DMA request line changes by itself: the SPUCNT transfer
+  // mode is latched, or the FIFO has been dealt with.
   u32 cycles_until_event() const;
   static constexpr u32 sample_cycles() { return psx::CPU_CLOCK_HZ / 44100u; }
   void push_cd_audio_samples(const std::vector<s16> &samples, u32 sample_rate);

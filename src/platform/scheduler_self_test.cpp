@@ -522,6 +522,43 @@ void test_dma_starts_on_device_event() {
   report("dma_starts_at_device_event", pass, detail);
 }
 
+// A device can be brought up to date by something other than its own event: the
+// SPU at the end of a scanline, the MDEC by a status read. A transfer that waits
+// for the request line that rises there must still start. (R4 hung on this.)
+void test_dma_sees_requests_raised_by_any_sync() {
+  char detail[128];
+  auto sys = make_system();
+  mdec_feed_macroblock(*sys);
+  sys->write32(kDmaDpcr, 0x00080080u); // channels 1 and 4
+  sys->write32(kDmaBase + 1 * 0x10 + 0, 0x4000u);
+  sys->write32(kDmaBase + 1 * 0x10 + 4, (1u << 16) | 128u);
+  sys->write32(kDmaBase + 1 * 0x10 + 8, 0x01000200u);
+  const u64 ready =
+      sys->debug_mdec_synced_cycle() + sys->debug_mdec().cycles_until_event();
+  sys->service_device_events(now(*sys)); // nothing to move yet
+  tick_clock(*sys, ready - now(*sys));
+  (void)sys->read32(kMdecStatus);
+  sys->service_device_events(now(*sys));
+  const bool mdec = now(*sys) > ready;
+
+  sys = make_system();
+  sys->write32(kDmaDpcr, 0x00080000u);
+  sys->write16(0x1F801DAAu, 0x8020u);
+  sys->write32(kDmaBase + 4 * 0x10 + 0, 0x4000u);
+  sys->write32(kDmaBase + 4 * 0x10 + 4, (8u << 16) | 16u);
+  sys->write32(kDmaBase + 4 * 0x10 + 8, 0x01000201u);
+  bool spu = false;
+  for (int step = 0; step < 4000 && !spu; ++step) {
+    tick_clock(*sys, 16u);
+    sys->sync_spu(now(*sys)); // as at every scanline
+    sys->service_device_events(now(*sys));
+    spu = (sys->read32(kDmaBase + 4 * 0x10 + 8) & (1u << 24)) == 0u;
+  }
+  std::snprintf(detail, sizeof(detail), "mdec=%d spu=%d", mdec ? 1 : 0,
+                spu ? 1 : 0);
+  report("dma_sees_requests_raised_by_any_sync", mdec && spu, detail);
+}
+
 // ── SIO ────────────────────────────────────────────────────────────────
 
 struct SioSignature {
@@ -990,6 +1027,7 @@ public:
     }
     return answer;
   }
+  System &system() { return *sys_; }
   static std::vector<u8> msf(int lba) {
     const auto abs = test_abs_msf(lba);
     return {abs[0], abs[1], abs[2]};
@@ -998,6 +1036,44 @@ public:
 private:
   std::unique_ptr<System> sys_;
 };
+
+// The CD-ROM's 8-bit bus makes its DMA far slower than RAM: 24 cycles a word
+// with the delay the BIOS sets and 40 with the one most games set.
+void test_cdrom_dma_bus_time() {
+  const auto bin = libcrypt_temp_dir() / "dma_time.bin";
+  write_test_bin(bin, 64);
+  char detail[128];
+  bool pass = true;
+  u64 cycles[2] = {};
+  const u32 delays[2] = {0x00020843u, 0x00020943u};
+  const u64 documented[2] = {24u * 512u, 40u * 512u};
+  for (int i = 0; i < 2; ++i) {
+    CdRig rig(bin);
+    System &sys = rig.system();
+    sys.write32(0x1F801020u, 0x00031125u);
+    sys.write32(0x1F801018u, delays[i]);
+    rig.command(0x0E, {0x80});
+    rig.command(0x02, CdRig::msf(16));
+    rig.command(0x06);
+    rig.wait();
+    sys.write8(kCdIndex, 0);
+    sys.write8(kCdReg3, 0x80u);
+    sys.write32(0x1F8010F0u, 0x00008000u);
+    sys.write32(0x1F8010B0u, 0x00010000u);
+    sys.write32(0x1F8010B4u, 0x00010200u);
+    const u64 start = now(sys);
+    sys.write32(0x1F8010B8u, 0x11000000u);
+    cycles[i] = now(sys) - start;
+    pass = pass && cycles[i] >= documented[i] &&
+           cycles[i] <= documented[i] + documented[i] / 20u;
+  }
+  std::snprintf(detail, sizeof(detail), "bios=%llu/%llu games=%llu/%llu",
+                static_cast<unsigned long long>(cycles[0]),
+                static_cast<unsigned long long>(documented[0]),
+                static_cast<unsigned long long>(cycles[1]),
+                static_cast<unsigned long long>(documented[1]));
+  report("cdrom_dma_bus_time", pass, detail);
+}
 
 // ps1-tests' cdrom/getloc on a console: a seek answers INT2 with status 0x02
 // once the head has arrived, and the position commands then report the target.
@@ -1117,6 +1193,7 @@ int run_scheduler_self_tests(const std::string &bios_path) {
   test_mdec_ready_deadline();
   test_dma_otc_completion();
   test_dma_starts_on_device_event();
+  test_dma_sees_requests_raised_by_any_sync();
   test_sio_additivity_and_deadline();
   test_frame_scheduler_exact(CpuExecutionMode::Interpreter,
                              "frame_scheduler_exact_interpreter");
@@ -1127,6 +1204,7 @@ int run_scheduler_self_tests(const std::string &bios_path) {
   test_libcrypt_getlocp_stale();
   test_cdrom_abandoned_sectors();
   test_cdrom_seek_completion();
+  test_cdrom_dma_bus_time();
   std::printf("SCHED_TEST_SUMMARY checks=%d failures=%d\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 2;
 }

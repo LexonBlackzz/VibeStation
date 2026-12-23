@@ -364,9 +364,16 @@ void System::sync_spu(u64 target_cycle) {
         return;
     }
 
+    const bool requested = spu_.dma_request();
     if (spu_skip_sync_for_turbo_) {
+        spu_.tick_transfer(static_cast<u32>(std::min<u64>(
+            target_cycle - spu_synced_cpu_cycle_,
+            std::numeric_limits<u32>::max())));
         spu_synced_cpu_cycle_ = target_cycle;
         spu_.mark_synced_to_cpu(spu_synced_cpu_cycle_);
+        if (!requested && spu_.dma_request()) {
+            note_dma_request(target_cycle);
+        }
         return;
     }
 
@@ -402,6 +409,9 @@ void System::sync_spu(u64 target_cycle) {
     }
     spu_synced_cpu_cycle_ = target_cycle;
     spu_.mark_synced_to_cpu(spu_synced_cpu_cycle_);
+    if (!requested && spu_.dma_request()) {
+        note_dma_request(target_cycle);
+    }
 }
 
 void System::set_grim_genome(GrimGenomeRuntime *genome) {
@@ -471,7 +481,11 @@ void System::sync_timers(u64 target_cycle) {
     }
 }
 
+// Anything can bring a device up to date: its own event, a register access, the
+// end of a scanline. Whichever it is, a transfer waiting for the request line
+// that rises on the way has to be told, or it waits for ever.
 void System::sync_cdrom(u64 target_cycle) {
+    const bool requested = cdrom_.dma_request();
     while (cdrom_synced_cycle_ < target_cycle) {
         // Advance to the next drive event so it is applied at its own cycle
         // (later effects, delays and IRQ gaps are then measured from it).
@@ -482,9 +496,14 @@ void System::sync_cdrom(u64 target_cycle) {
         CatchupScope scope(catchup_active_, catchup_cycle_, cdrom_synced_cycle_);
         cdrom_.tick(static_cast<u32>(step));
     }
+    if (!requested && cdrom_.dma_request()) {
+        note_dma_request(target_cycle);
+    }
 }
 
 void System::sync_mdec(u64 target_cycle) {
+    const bool wanted_input = mdec_.dma_in_request();
+    const bool had_output = mdec_.dma_out_request();
     while (mdec_synced_cycle_ < target_cycle) {
         const u32 event = mdec_.cycles_until_event();
         const u64 step = std::min<u64>(target_cycle - mdec_synced_cycle_,
@@ -492,6 +511,10 @@ void System::sync_mdec(u64 target_cycle) {
         mdec_synced_cycle_ += step;
         CatchupScope scope(catchup_active_, catchup_cycle_, mdec_synced_cycle_);
         mdec_.tick(static_cast<u32>(step));
+    }
+    if ((!wanted_input && mdec_.dma_in_request()) ||
+        (!had_output && mdec_.dma_out_request())) {
+        note_dma_request(target_cycle);
     }
 }
 
@@ -593,6 +616,12 @@ void System::rebase_scheduler_clock() {
     spu_.mark_synced_to_cpu(cycle);
     frame_edge_cycle_ = cycle;
     dma_service_cycle_ = kNoDeadline;
+}
+
+void System::note_dma_request(u64 cycle) {
+    if (dma_.has_waiting_channel()) {
+        dma_service_cycle_ = std::min(dma_service_cycle_, cycle);
+    }
 }
 
 void System::note_device_state_changed() {
@@ -2896,6 +2925,22 @@ void System::step() {
 void System::spu_dma_write(u32 val) {
     sync_spu_to_cpu();
     spu_.dma_write(val);
+}
+
+u32 System::cdrom_dma_word_cycles() const {
+    // The CD-ROM sits on an 8-bit bus whose timing the program sets: access
+    // time in bits 4-7 of its delay register, plus the shared recovery (bit 8)
+    // and minimum (bit 11) times of COM_DELAY.
+    const u32 delay = mem_ctrl_[0x18 / 4];
+    const u32 common = mem_ctrl_[0x20 / 4];
+    u32 byte_cycles = ((delay >> 4) & 0xFu) + 2u;
+    if ((delay & 0x100u) != 0u && (common & 0xFu) != 0u) {
+        byte_cycles += (common & 0xFu) - 1u;
+    }
+    if ((delay & 0x800u) != 0u) {
+        byte_cycles = std::max(byte_cycles, ((common >> 12) & 0xFu) + 2u);
+    }
+    return byte_cycles * 4u;
 }
 
 u32 System::spu_dma_read() {

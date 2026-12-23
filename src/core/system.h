@@ -608,6 +608,8 @@ public:
   void service_device_events(u64 target_cycle);
   // Called after device MMIO that may have created an earlier deadline.
   void note_device_state_changed();
+  // Called by the syncs when a device's DMA request line has risen.
+  void note_dma_request(u64 cycle);
   // After the CPU clock was set externally (tools/tests): declare every device
   // synced to the current cycle and start the next frame there.
   void rebase_scheduler_clock();
@@ -631,6 +633,7 @@ public:
   u32 gpu_read() { return gpu_.read_data(); }
   bool gpu_dma_request() const { return gpu_.dma_request(); }
   u32 cdrom_dma_read() { return cdrom_.dma_read(); }
+  u32 cdrom_dma_word_cycles() const;
   bool cdrom_dma_request() const { return cdrom_.dma_request(); }
   bool cdrom_data_ready() const { return cdrom_.sector_data_ready(); }
   bool cdrom_data_request_flag() const { return cdrom_.sector_data_request(); }

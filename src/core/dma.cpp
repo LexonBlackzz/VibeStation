@@ -409,12 +409,17 @@ void DmaController::execute_dma(int channel) {
   }
 }
 
-u32 DmaController::dma_ram_tick_cost(u32 word_count) const {
-  if (word_count == 0) {
-    return 0;
+u32 DmaController::bus_cycles(int channel, u32 words) const {
+  // RAM delivers a word per cycle and needs one more to open each 16-word row.
+  const u32 ram_cycles = words + (words + 15u) / 16u;
+  switch (channel) {
+  case 3:
+    return std::max(ram_cycles, words * sys_->cdrom_dma_word_cycles());
+  case 4:
+    return words * 4u + words / 8u;
+  default:
+    return ram_cycles;
   }
-
-  return word_count + ((word_count + 15u) / 16u);
 }
 
 void DmaController::dma_block(int channel, u32 max_words) {
@@ -625,7 +630,7 @@ void DmaController::dma_block(int channel, u32 max_words) {
       }
     }
     if (sys_ != nullptr) {
-      sys_->add_cpu_cycle_penalty(dma_ram_tick_cost(transfer_words));
+      sys_->add_cpu_cycle_penalty(bus_cycles(channel, transfer_words));
     }
     return;
   }
@@ -715,7 +720,7 @@ void DmaController::dma_block(int channel, u32 max_words) {
   }
 
   if (sys_ != nullptr) {
-    sys_->add_cpu_cycle_penalty(dma_ram_tick_cost(transfer_words));
+    sys_->add_cpu_cycle_penalty(bus_cycles(channel, transfer_words));
   }
 
   if (!from_ram && channel == 3 && g_log_fmv_diagnostics) {
@@ -867,7 +872,7 @@ void DmaController::dma_linked_list(int channel) {
 
   moved_words_[channel] += transferred_words;
   if (sys_ != nullptr) {
-    sys_->add_cpu_cycle_penalty(dma_ram_tick_cost(transferred_words));
+    sys_->add_cpu_cycle_penalty(bus_cycles(channel, transferred_words));
   }
 }
 
@@ -929,7 +934,14 @@ void DmaController::tick() {
 bool DmaController::request_active(int channel) const {
   const DmaChannel &ch = channels_[channel];
   if (ch.sync_mode() == DmaChannel::SyncMode::Immediate) {
-    return true;
+    if (ch.trigger()) {
+      return true;
+    }
+    // Without the manual trigger a burst starts when the device asks for it.
+    // Nothing drives the request lines of the last two channels.
+    if (channel >= 5) {
+      return false;
+    }
   }
   if (ch.sync_mode() == DmaChannel::SyncMode::LinkedList) {
     return true;

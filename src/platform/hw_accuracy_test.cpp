@@ -56,6 +56,15 @@ void run_cycles(System &sys, u64 cycles) {
   }
 }
 
+// The same, with devices serviced at their own events as in a running system.
+void run_devices(System &sys, u64 cycles) {
+  const u64 end = sys.cpu().cycle_count() + cycles;
+  while (sys.cpu().cycle_count() < end) {
+    sys.add_cpu_cycle_penalty(16u);
+    sys.service_device_events(sys.cpu().cycle_count());
+  }
+}
+
 // ── GTE ────────────────────────────────────────────────────────────────
 
 void test_gte_console_vectors() {
@@ -725,6 +734,123 @@ void test_dma_otc_control_bits() {
   report("dma_otc_ignores_sync_mode", ok);
 }
 
+// ps1-tests' spu/memory-transfer: a burst (sync mode 0) without the manual
+// trigger bit starts as soon as the device asks for data.
+void test_dma_burst_waits_for_the_device() {
+  auto sys = make_system();
+  constexpr u32 kChannel = 0x1F8010C0u; // SPU
+  constexpr u32 kSpuAddress = 0x2100u;
+  const char text[17] = "Hello there   :)";
+  for (u32 i = 0; i < 4u; ++i) {
+    u32 word = 0;
+    std::memcpy(&word, text + i * 4u, 4u);
+    sys->write32(0x1000u + i * 4u, word);
+  }
+  sys->write32(0x1F8010F0u, 0x00080000u);
+  const auto transfer = [&](u32 address, u32 control, u16 mode) {
+    sys->write16(0x1F801DAAu, 0x8000u);
+    run_devices(*sys, 5000u);
+    sys->write16(0x1F801DA6u, static_cast<u16>(kSpuAddress / 8u));
+    sys->write32(kChannel, address);
+    sys->write32(kChannel + 4u, 4u);
+    sys->write32(kChannel + 8u, control);
+    const bool waited = (sys->read32(kChannel + 8u) & 0x01000000u) != 0u;
+    sys->write16(0x1F801DAAu, static_cast<u16>(0x8000u | (mode << 4)));
+    run_devices(*sys, 20000u);
+    const bool done = (sys->read32(kChannel + 8u) & 0x01000000u) == 0u;
+    return waited && done;
+  };
+  const bool wrote = transfer(0x1000u, 0x01000001u, 2u);
+  const bool stored =
+      std::memcmp(sys->spu().spu_ram_mut_data() + kSpuAddress, text, 16u) == 0;
+  const bool read = transfer(0x2000u, 0x01000000u, 3u);
+  bool loaded = true;
+  for (u32 i = 0; i < 4u; ++i) {
+    loaded = loaded && sys->read32(0x2000u + i * 4u) ==
+                           sys->read32(0x1000u + i * 4u);
+  }
+  report("dma_burst_starts_on_device_request",
+         wrote && stored && read && loaded,
+         format("write=%d stored=%d read=%d loaded=%d", wrote, stored, read,
+                loaded));
+}
+
+// The SPU stores what its FIFO holds before it asks for the next block, so a
+// block transfer leaves the CPU time to run. The console log bounds 1024 bytes
+// to between 0.1 and 1.1 times 16384 cycles.
+void test_dma_spu_blocks_are_paced() {
+  constexpr u32 kChannel = 0x1F8010C0u;
+  constexpr u64 kFastest = 1638u;
+  constexpr u64 kSlowest = 18022u;
+  bool pass = true;
+  std::string detail;
+  for (const u32 mode : {2u, 3u}) {
+    auto sys = make_system();
+    sys->write32(0x1F8010F0u, 0x00080000u);
+    sys->write16(0x1F801DAAu, static_cast<u16>(0x8000u | (mode << 4)));
+    run_devices(*sys, 5000u);
+    sys->write32(kChannel, 0x1000u);
+    sys->write32(kChannel + 4u, (16u << 16) | 16u);
+    const u64 start = sys->cpu().cycle_count();
+    sys->write32(kChannel + 8u, mode == 2u ? 0x01000201u : 0x01000200u);
+    const auto busy = [&]() {
+      return (sys->read32(kChannel + 8u) & 0x01000000u) != 0u;
+    };
+    const bool runs_beside_cpu = busy();
+    while (busy() && sys->cpu().cycle_count() - start < 100000u) {
+      run_devices(*sys, 16u);
+    }
+    const u64 cycles = sys->cpu().cycle_count() - start;
+    pass = pass && runs_beside_cpu && cycles > kFastest && cycles < kSlowest;
+    detail += format("%s=%llu ", mode == 2u ? "write" : "read",
+                     static_cast<unsigned long long>(cycles));
+  }
+  report("dma_spu_blocks_are_paced", pass, detail + "console=1638..18022");
+}
+
+// Documented bus speed: the SPU takes 4 cycles a word where RAM, GPU and MDEC
+// take 1.
+void test_dma_spu_bus_time() {
+  auto sys = make_system();
+  sys->write32(0x1F8010F0u, 0x00080000u);
+  sys->write32(0x1F8010C0u, 0x1000u);
+  sys->write32(0x1F8010C4u, 256u);
+  const u64 start = sys->cpu().cycle_count();
+  sys->write32(0x1F8010C8u, 0x11000001u);
+  const u64 cycles = sys->cpu().cycle_count() - start;
+  report("dma_spu_bus_time", cycles >= 1024u && cycles <= 1100u,
+         format("256 words=%llu documented=1056",
+                static_cast<unsigned long long>(cycles)));
+}
+
+// Fast-forward leaves out the sound, but the SPU still has to accept data or
+// a game that loads samples waits for ever.
+void test_dma_spu_runs_while_sound_is_skipped() {
+  constexpr u32 kChannel = 0x1F8010C0u;
+  bool done[2] = {};
+  for (const bool skip_sound : {false, true}) {
+    auto sys = make_system();
+    sys->write32(0x80010000u, 0x08004000u); // j 0x80010000
+    sys->write32(0x80010004u, 0u);
+    CpuDebugState state = sys->cpu().debug_state();
+    state.pc = 0x80010000u;
+    state.next_pc = 0x80010004u;
+    state.current_pc = 0x80010000u;
+    sys->cpu().debug_set_state(state);
+    sys->write32(0x1F8010F0u, 0x00080000u);
+    sys->write16(0x1F801DAAu, 0x8020u);
+    sys->write32(kChannel, 0x1000u);
+    sys->write32(kChannel + 4u, (16u << 16) | 16u);
+    sys->write32(kChannel + 8u, 0x01000201u);
+    for (int frame = 0; frame < 3; ++frame) {
+      sys->run_frame(false, skip_sound);
+    }
+    done[skip_sound] = (sys->read32(kChannel + 8u) & 0x01000000u) == 0u;
+  }
+  report("dma_spu_runs_while_sound_is_skipped", done[0] && done[1],
+         format("normal=%d skipped=%d", done[0], done[1]));
+}
+
 // ── CPU and bus timing ─────────────────────────────────────────────────
 
 // Runs `program` at 0x80010000 and returns the cycles its first
@@ -940,6 +1066,10 @@ int run_hw_accuracy_tests() {
   test_gpu_overlapping_copy_console_capture();
   test_gpu_status_and_draw_mode();
   test_dma_otc_control_bits();
+  test_dma_burst_waits_for_the_device();
+  test_dma_spu_blocks_are_paced();
+  test_dma_spu_bus_time();
+  test_dma_spu_runs_while_sound_is_skipped();
   std::printf("HW_TEST_SUMMARY checks=%d failures=%d\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 2;
 }
