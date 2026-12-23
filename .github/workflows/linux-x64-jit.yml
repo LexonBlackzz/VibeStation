@@ -82,6 +82,11 @@ jobs:
       - name: GPU self test
         run: ./build-linux/VibeStation --gpu-self-test
 
+      - name: Hardware accuracy and scheduler tests
+        run: |
+          ./build-linux/VibeStation --hw-accuracy-test
+          ./build-linux/VibeStation --scheduler-self-test
+
       - name: Grim Reaper tests (the parts that need no BIOS)
         run: |
           ./build-linux/VibeStation --grim-gene-test

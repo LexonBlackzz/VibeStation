@@ -95,6 +95,7 @@ set(VIBESTATION_SOURCES
     src/platform/cpu_backend_compare_runner.cpp
     src/platform/gpu_correctness_runner.cpp
     src/platform/scheduler_self_test.cpp
+    src/platform/hw_accuracy_test.cpp
     src/platform/grim_eval_runner.cpp
     src/platform/grim_gene_test.cpp
     src/platform/grim_map_runner.cpp

@@ -16,6 +16,7 @@
 #include "platform/grim_pull_test.h"
 #include "core/grim_disc.h"
 #include "core/grim_genome.h"
+#include "platform/hw_accuracy_test.h"
 #include "platform/scheduler_self_test.h"
 #include "platform/sample_profiler.h"
 #include "ui/app.h"
@@ -3565,6 +3566,9 @@ int main(int argc, char *argv[]) {
 
   if (std::find(args.begin(), args.end(), "--gpu-self-test") != args.end()) {
     return run_gpu_correctness_tests();
+  }
+  if (std::find(args.begin(), args.end(), "--hw-accuracy-test") != args.end()) {
+    return run_hw_accuracy_tests();
   }
   if (std::find(args.begin(), args.end(), "--gpu-benchmark") != args.end()) {
     return run_gpu_microbenchmark();
