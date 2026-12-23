@@ -482,6 +482,7 @@ void CdRom::reset() {
   sector_redelivery_pending_ = false;
   sector_redelivery_delay_cycles_ = 0;
   last_irq_clear_cycle_ = 0;
+  last_data_read_cycle_ = 0;
 
   atv_pending_ = {0x80u, 0x00u, 0x80u, 0x00u};
   atv_active_ = atv_pending_;
@@ -755,6 +756,7 @@ bool CdRom::swap_disc_image(const std::string &bin_path,
   interrupt_flag_ = 0;
   refresh_irq_line();
   last_irq_clear_cycle_ = 0;
+  last_data_read_cycle_ = 0;
 
   LOG_INFO("CDROM: Live inserted disc - %zu track(s) from %s", tracks_.size(),
            resolved_disc_path_.c_str());
@@ -1841,6 +1843,28 @@ bool CdRom::has_unread_data_buffer() const {
   return data_ready_ && data_index_ < static_cast<int>(data_buffer_.size());
 }
 
+// The drive never waits for a sector to be read; the next one is announced as
+// soon as INT1 has been acknowledged. Here the visible sector is held a little
+// longer so that a slow handler can still read it, but not once the host is
+// clearly done with it, or the stream would stop for good. (A-Train peeks at
+// 32 bytes of the filler sectors in its movie; Barbie Super Sports does the
+// same for its music and leaves the data request set.)
+bool CdRom::host_finished_with_sector() const {
+  if (data_index_ > 0 && !data_request_) {
+    return true; // dropping the request empties the data FIFO
+  }
+  if (sys_ == nullptr) {
+    return false;
+  }
+  const u64 now = static_cast<u64>(sys_->device_cpu_cycle());
+  const u64 last_use = std::max(last_irq_clear_cycle_, last_data_read_cycle_);
+  const u64 idle = now > last_use ? now - last_use : 0u;
+  const u64 period = static_cast<u64>(std::max(1, read_period_cycles_));
+  // Requested but untouched: a transfer may be about to start.
+  const bool transfer_armed = data_request_ && data_index_ == 0;
+  return idle >= (transfer_armed ? period : period / 2u);
+}
+
 bool CdRom::should_defer_sector_irq_for_unread_buffer() const {
   if (!has_unread_data_buffer()) {
     return false;
@@ -1854,7 +1878,8 @@ bool CdRom::should_defer_sector_irq_for_unread_buffer() const {
       (active_data_stream_header_consumed_ ||
        data_index_ >= kRawSectorStreamHeaderBytes);
   const bool active_data_irq = (interrupt_flag_ & kHintTypeMask) == 1u;
-  if (stream_header_consumed && !active_data_irq) {
+  if (!active_data_irq &&
+      (stream_header_consumed || host_finished_with_sector())) {
     return false;
   }
 
@@ -2793,6 +2818,7 @@ u8 CdRom::read8(u32 offset) {
         }
       }
       ++data_index_;
+      last_data_read_cycle_ = sys_ ? static_cast<u64>(sys_->device_cpu_cycle()) : 0u;
       if (read_whole_sector_ && (mode_ & 0x40u) != 0u &&
           data_index_ >= kRawSectorStreamHeaderBytes) {
         active_data_stream_header_consumed_ = true;
@@ -3256,6 +3282,7 @@ u32 CdRom::dma_read() {
     }
     value |= static_cast<u32>(byte) << (i * 8u);
   }
+  last_data_read_cycle_ = sys_ ? static_cast<u64>(sys_->device_cpu_cycle()) : 0u;
 
   if (read_whole_sector_ && (mode_ & 0x40u) != 0u &&
       data_index_ >= kRawSectorStreamHeaderBytes) {

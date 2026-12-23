@@ -850,6 +850,106 @@ int test_cd_run_getlocp(const std::filesystem::path &bin, int first_sector,
   return (from_bcd(r[5]) * 60 + from_bcd(r[6])) * 75 + from_bcd(r[7]) - 150;
 }
 
+// Reads a disc while the host takes `bytes_per_sector` bytes of every sector
+// and leaves the rest, as games do with sectors they do not want. The drive
+// must keep announcing new sectors. Returns the INT1s seen for the sectors read.
+struct CdPartialRead {
+  int sectors = 0;
+  int int1 = 0;
+  bool payload_ok = true;
+};
+
+CdPartialRead test_cd_partial_reads(const std::filesystem::path &bin, u8 mode,
+                                    int bytes_per_sector, bool drop_request) {
+  CdPartialRead result;
+  auto sys = make_system();
+  if (!sys->load_game(bin.string(), "")) {
+    result.payload_ok = false;
+    return result;
+  }
+  cd_prepare(*sys);
+  auto settle = [&](u64 cycles) {
+    for (u64 done = 0; done < cycles; done += 2000) {
+      tick_clock(*sys, 2000);
+      sync_cd_now(*sys);
+    }
+  };
+  // Acknowledges a pending interrupt the way a handler does: response first.
+  auto handle = [&]() -> int {
+    sys->write8(kCdIndex, 1);
+    const int irq = sys->read8(kCdReg3) & 7;
+    if (irq != 0) {
+      for (int i = 0; i < 16; ++i) {
+        sys->read8(kCdReg1);
+      }
+      sys->write8(kCdReg3, 0x1Fu);
+    }
+    sys->write8(kCdIndex, 0);
+    return irq;
+  };
+  sys->write8(kCdIndex, 0);
+  sys->write8(kCdReg2, mode);
+  cd_send_command(*sys, 0x0E); // Setmode
+  settle(60000);
+  handle();
+  sys->write8(kCdIndex, 0);
+  for (u8 b : test_abs_msf(4)) {
+    sys->write8(kCdReg2, b);
+  }
+  cd_send_command(*sys, 0x02); // Setloc
+  settle(100000);
+  handle();
+  const u64 base = sys->cdrom().sector_count();
+  cd_send_command(*sys, 0x1B); // ReadS
+  for (int guard = 0; guard < 20000 && sys->cdrom().sector_count() < base + 20u;
+       ++guard) {
+    settle(2000);
+    if (handle() != 1) {
+      continue;
+    }
+    ++result.int1;
+    if (bytes_per_sector > 0) {
+      sys->write8(kCdReg3, 0x80u); // request data
+      const bool whole = (mode & 0x20u) != 0u;
+      for (int i = 0; i < bytes_per_sector; ++i) {
+        const u8 value = sys->read8(kCdReg2);
+        // Bytes 0-2 of a whole sector are its address: it must be a new one.
+        if (whole && i == 2) {
+          const int expected = test_abs_msf(4 + result.int1 - 1)[2];
+          result.payload_ok = result.payload_ok && value == expected;
+        }
+      }
+      if (drop_request) {
+        sys->write8(kCdReg3, 0x00u);
+      }
+    }
+  }
+  result.sectors = static_cast<int>(sys->cdrom().sector_count() - base);
+  return result;
+}
+
+void test_cdrom_abandoned_sectors() {
+  const auto dir = libcrypt_temp_dir();
+  const auto bin = dir / "abandoned.bin";
+  write_test_bin(bin, 64);
+  // No sector may be lost: one INT1 each (the last may still be on its way).
+  const auto check = [&](const char *name, u8 mode, int bytes, bool drop_request) {
+    const CdPartialRead r = test_cd_partial_reads(bin, mode, bytes, drop_request);
+    char detail[96];
+    std::snprintf(detail, sizeof(detail), "sectors=%d int1=%d order=%s", r.sectors,
+                  r.int1, r.payload_ok ? "ok" : "wrong");
+    report(name, r.int1 >= r.sectors - 1 && r.payload_ok, detail);
+  };
+  // A-Train's movie player reads only the 32-byte STR header of a filler sector.
+  check("cdrom_continues_after_header_only_read", 0xC0, 32, true);
+  check("cdrom_continues_after_partial_read_data_mode", 0x80, 16, true);
+  check("cdrom_continues_after_partial_read_whole_sector", 0xE0, 12, true);
+  // Barbie Super Sports does so for its music without dropping the request.
+  check("cdrom_continues_with_request_left_set", 0xE0, 32, false);
+  check("cdrom_continues_after_ignored_sectors", 0x80, 0, true);
+  check("cdrom_full_reads_see_every_sector", 0x80, 2048, true);
+}
+
 void test_libcrypt_getlocp_stale() {
   const auto dir = libcrypt_temp_dir();
   const auto bin = dir / "drive.bin";
@@ -889,6 +989,7 @@ int run_scheduler_self_tests(const std::string &bios_path) {
   test_snapshot_determinism(bios_path);
   test_libcrypt_sbi_parse();
   test_libcrypt_getlocp_stale();
+  test_cdrom_abandoned_sectors();
   std::printf("SCHED_TEST_SUMMARY checks=%d failures=%d\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 2;
 }

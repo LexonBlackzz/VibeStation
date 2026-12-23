@@ -282,6 +282,7 @@ private:
   bool sector_redelivery_pending_ = false;
   int sector_redelivery_delay_cycles_ = 0;
   u64 last_irq_clear_cycle_ = 0;
+  u64 last_data_read_cycle_ = 0;
 
   // Status byte
   u8 stat_byte() const;
@@ -349,6 +350,7 @@ private:
   void complete_active_data_buffer();
   void promote_queued_sector_after_drain(bool immediate);
   bool has_unread_data_buffer() const;
+  bool host_finished_with_sector() const;
   bool should_defer_sector_irq_for_unread_buffer() const;
   void service_pending_irq();
   void refresh_irq_line();

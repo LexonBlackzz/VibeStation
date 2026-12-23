@@ -352,6 +352,7 @@ void CdRom::save_state(std::vector<u8>& buf) const {
   write_val(static_cast<u8>(sector_redelivery_pending_));
   write_val(static_cast<s32>(sector_redelivery_delay_cycles_));
   write_val(last_irq_clear_cycle_);
+  write_val(last_data_read_cycle_);
 
   write_vec(last_sector_payload_);
   write_val(static_cast<u8>(last_sector_had_data_));
@@ -504,6 +505,7 @@ void CdRom::restore_state(const u8*& pos, size_t& remaining) {
   { u8 v; read_val(v); sector_redelivery_pending_ = v != 0; }
   { s32 v; read_val(v); sector_redelivery_delay_cycles_ = v; }
   read_val(last_irq_clear_cycle_);
+  read_val(last_data_read_cycle_);
 
   read_vec(last_sector_payload_);
   { u8 v; read_val(v); last_sector_had_data_ = v != 0; }
