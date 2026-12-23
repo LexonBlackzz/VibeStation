@@ -40,6 +40,7 @@ private:
   s16 sx[3] = {}, sy[3] = {}; // SXY0-SXY2 (screen XY FIFO)
   u16 sz[4] = {};             // SZ0-SZ3 (screen Z FIFO)
   u32 rgb_fifo[3] = {};       // RGB FIFO
+  u32 res1 = 0;               // Unused register 23, readable and writable
 
   s64 mac[4] = {};        // MAC0-MAC3 (accumulator) — 44-bit for MAC1..3
                           // Note: MAC1-3 store the sf-shifted value (>> sf),

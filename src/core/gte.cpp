@@ -60,6 +60,8 @@ u32 Gte::read_data(u32 reg) const {
     return rgb_fifo[1];
   case 22:
     return rgb_fifo[2];
+  case 23:
+    return res1; // RES1: no function, but it holds what was written
   case 24:
     return static_cast<u32>(mac[0]);
   case 25:
@@ -256,6 +258,9 @@ void Gte::write_data(u32 reg, u32 value) {
     break;
   case 22:
     rgb_fifo[2] = value;
+    break;
+  case 23:
+    res1 = value;
     break;
   case 24:
     mac[0] = static_cast<s32>(value);
@@ -762,6 +767,9 @@ void Gte::cmd_rtps(int v_idx, bool set_mac0) {
   const s64 x_term = static_cast<s64>(ir[1]) * div_result;
   s64 screen_x = static_cast<s64>(ofx) + (g_gpu_widescreen ? x_term * 3 / 4 : x_term);
   s64 screen_y = static_cast<s64>(ofy) + static_cast<s64>(ir[2]) * div_result;
+  // Both sums go through MAC0, so they can set its overflow flags.
+  normalize_mac(0, screen_x);
+  normalize_mac(0, screen_y);
 
   s16 sx_val = static_cast<s16>(
       clamp(static_cast<s32>(screen_x >> 16), -0x400, 0x3FF, 1u << 14));
@@ -781,7 +789,9 @@ void Gte::cmd_rtps(int v_idx, bool set_mac0) {
   if (set_mac0) {
     s64 mac0_val = static_cast<s64>(dqb) + static_cast<s64>(dqa) * div_result;
     set_mac(0, mac0_val);
-    set_ir(0, static_cast<s32>(mac[0] >> 12), false);
+    // IR0 saturates from the full sum, not from the truncated MAC0: close to
+    // the camera the sum overflows and the wrapped value flips the fog.
+    set_ir(0, static_cast<s32>(mac0_val >> 12), false);
   }
 }
 

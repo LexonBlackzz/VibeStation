@@ -33,6 +33,7 @@ void Gte::save_state(std::vector<u8>& buf) const {
   write(sz, sizeof(sz));
   write(rgb_fifo, sizeof(rgb_fifo));
   write(mac, sizeof(mac));
+  write_val(res1);
   write_val(otz);
   write_val(lzcs);
   write_val(lzcr);
@@ -73,6 +74,7 @@ void Gte::restore_state(const u8*& pos, size_t& remaining) {
   read(sz, sizeof(sz));
   read(rgb_fifo, sizeof(rgb_fifo));
   read(mac, sizeof(mac));
+  read_val(res1);
   read_val(otz);
   read_val(lzcs);
   read_val(lzcr);
