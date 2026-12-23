@@ -101,9 +101,9 @@ TimerConfig random_timer_config(Rng &rng) {
   if (rng.below(3) == 0) mode |= 1u << 5; // irq on overflow
   if (rng.below(2)) mode |= 1u << 6; // repeat
   if (rng.below(3) == 0) mode |= 1u << 7; // toggle
-  // Only system-clock sources advance with time (HBlank/dot sources tick
-  // from scanline edges, which the scheduler owns).
-  const u32 source = cfg.index == 2 ? rng.below(4) : (rng.below(2) ? 2u : 0u);
+  // Timer 1's HBlank source ticks from scanline edges, which the scheduler
+  // owns; every other source advances with time.
+  const u32 source = cfg.index != 1 ? rng.below(4) : (rng.below(2) ? 2u : 0u);
   mode |= static_cast<u16>(source << 8);
   cfg.mode = mode;
   cfg.target = rng.below(4) == 0 ? static_cast<u16>(rng.next())
@@ -143,6 +143,7 @@ bool timers_equal(System &a, System &b) {
     }
   }
   return a.debug_timer2_sysclk8_remainder() == b.debug_timer2_sysclk8_remainder() &&
+         a.debug_timer0_dot_remainder() == b.debug_timer0_dot_remainder() &&
          a.irq().stat() == b.irq().stat();
 }
 

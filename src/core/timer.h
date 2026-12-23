@@ -3,7 +3,7 @@
 #include <vector>
 
 // ── Hardware Timers (Root Counters) ────────────────────────────────
-// Timer 0: Pixel clock / dot clock
+// Timer 0: System clock or dot clock
 // Timer 1: Horizontal retrace
 // Timer 2: System clock / 8
 
@@ -68,6 +68,9 @@ public:
   // Width of the bit-10 IRQ-request pulse in pulse mode (mode bit 7 = 0).
   static constexpr u32 kIrqPulseCycles = 4u;
   void hblank_pulse();
+  // Timer 0 counts pixels: its rate follows the GPU's horizontal resolution,
+  // so the timers must be synced before that changes.
+  bool uses_dot_clock() const { return counts_dots(0); }
   void set_vblank(bool active);
 
   void save_state(std::vector<u8>& buf) const;
@@ -90,15 +93,21 @@ private:
   Timer timers_[3];
   bool hblank_active_ = false;
   bool vblank_active_ = false;
+  // Fraction of a pixel already counted, in 1/7 GPU clocks (the GPU runs at
+  // 11/7 of the CPU clock).
   u32 timer0_dot_cycle_remainder_ = 0;
   u32 timer2_sysclk8_cycle_remainder_ = 0;
 
   // Ticks until the timer's next target / overflow event (both >= 1).
   static u32 ticks_to_target(const Timer &t);
   static u32 ticks_to_overflow(const Timer &t);
-  // Timer 2 in sysclk/8 modes: cycles to produce `ticks` timer ticks.
+  // CPU cycles until the timer has produced `ticks` more ticks.
   u32 cycles_for_ticks(int index, u32 ticks) const;
-  bool counts_system_clock(int index) const;
+  // True when the timer advances with CPU time (not with HBlank edges).
+  bool counts_time(int index) const;
+  bool counts_dots(int index) const;
+  // Length of one pixel in 1/7 GPU clocks at the current resolution.
+  u32 dot_period() const;
   bool counts_eighths(int index) const;
   void advance_timer(int index, u32 cycles);
   // Apply the events reached after exactly `ticks` ticks (counter moves there).

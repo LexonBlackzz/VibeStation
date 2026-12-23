@@ -2930,6 +2930,11 @@ struct System::IoScope {
             notify = write;
         } else if (io >= 0xC00 && io < 0x1000) {
             notify = write;
+        } else if (write && io >= 0x814 && io < 0x818 &&
+                   sys.timers_.uses_dot_clock()) {
+            // GP1 can change the resolution, and with it timer 0's rate.
+            sys.sync_timers(sys.device_cpu_cycle());
+            notify = true;
         }
     }
     ~IoScope() {

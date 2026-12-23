@@ -4,7 +4,8 @@
 
 namespace {
 u64 g_timer_trace_counter = 0;
-
+// 1/7 GPU clocks per CPU cycle (GPU clock = CPU clock * 11 / 7).
+constexpr u32 kDotUnitsPerCycle = 11u;
 }
 
 void Timers::reset() {
@@ -140,12 +141,23 @@ u32 Timers::ticks_to_overflow(const Timer &t) {
   return 0x10000u - (t.counter & 0xFFFFu);
 }
 
-bool Timers::counts_system_clock(int index) const {
+bool Timers::counts_time(int index) const {
   if (index == 2) {
     return true; // sources 0/1 = sysclk, 2/3 = sysclk / 8
   }
   const u8 source = timers_[index].clock_source();
-  return source == 0 || source == 2;
+  return index == 0 || source == 0 || source == 2; // timer 1: 1/3 = HBlank
+}
+
+bool Timers::counts_dots(int index) const {
+  return index == 0 && (timers_[0].clock_source() & 1u) != 0u;
+}
+
+u32 Timers::dot_period() const {
+  // GPU clocks per pixel for 256, 320, 512, 640 and 368 pixels.
+  static constexpr u32 kDividers[] = {10u, 8u, 5u, 4u, 7u};
+  const u8 hres = sys_ != nullptr ? sys_->gpu().display_mode().hres : 0u;
+  return 7u * kDividers[hres < 5u ? hres : 0u];
 }
 
 bool Timers::counts_eighths(int index) const {
@@ -157,6 +169,11 @@ bool Timers::counts_eighths(int index) const {
 }
 
 u32 Timers::cycles_for_ticks(int index, u32 ticks) const {
+  if (counts_dots(index)) {
+    const u32 period = dot_period();
+    const u32 done = std::min(timer0_dot_cycle_remainder_, period - 1u);
+    return (ticks * period - done + kDotUnitsPerCycle - 1u) / kDotUnitsPerCycle;
+  }
   if (!counts_eighths(index)) {
     return ticks;
   }
@@ -193,15 +210,22 @@ void Timers::add_ticks(int index, u32 ticks) {
 
 void Timers::advance_timer(int index, u32 cycles) {
   Timer &t = timers_[index];
-  const bool system_clock = counts_system_clock(index);
+  const bool timed = counts_time(index);
   const bool eighths = counts_eighths(index);
+  const bool dots = counts_dots(index);
+  const u32 dot_units = dots ? dot_period() : 0u;
+  if (dots) {
+    // Pixels got shorter since the last call (resolution change).
+    timer0_dot_cycle_remainder_ =
+        std::min(timer0_dot_cycle_remainder_, dot_units - 1u);
+  }
   u32 remaining = cycles;
   while (remaining > 0) {
     u32 step = remaining;
     if (t.irq_pulse_cycles_left != 0) {
       step = std::min(step, t.irq_pulse_cycles_left);
     }
-    const bool counting = system_clock && !is_paused_by_sync(index);
+    const bool counting = timed && !is_paused_by_sync(index);
     bool at_event = false;
     if (counting) {
       const u32 event_ticks =
@@ -220,6 +244,11 @@ void Timers::advance_timer(int index, u32 cycles) {
       timer2_sysclk8_cycle_remainder_ = total % 8u;
     } else if (index == 2) {
       timer2_sysclk8_cycle_remainder_ = 0;
+    } else if (dots) {
+      const u64 total = timer0_dot_cycle_remainder_ +
+                        static_cast<u64>(step) * kDotUnitsPerCycle;
+      ticks = static_cast<u32>(total / dot_units);
+      timer0_dot_cycle_remainder_ = static_cast<u32>(total % dot_units);
     }
     remaining -= step;
 
@@ -245,6 +274,18 @@ void Timers::advance_timer(int index, u32 cycles) {
         t.irq_on_target() && (t.irq_repeat() || !t.one_shot_done);
     if (remaining > 0 && !irq_possible && t.irq_pulse_cycles_left == 0 &&
         t.reset_on_target() && t.target > 0 && t.counter == 0) {
+      if (dots) {
+        const u64 period_units = static_cast<u64>(t.target) * dot_units;
+        const u64 total = timer0_dot_cycle_remainder_ +
+                          static_cast<u64>(remaining) * kDotUnitsPerCycle;
+        if (total >= period_units) {
+          t.mode |= (1u << 11);
+        }
+        const u64 rest = total % period_units;
+        t.counter = static_cast<u32>(rest / dot_units);
+        timer0_dot_cycle_remainder_ = static_cast<u32>(rest % dot_units);
+        return;
+      }
       const u32 period = eighths ? t.target * 8u : t.target;
       if (remaining >= period) {
         t.mode |= (1u << 11); // at least one target hit is being skipped
@@ -267,8 +308,8 @@ u32 Timers::cycles_until_irq() const {
   u32 best = kNoEvent;
   for (int i = 0; i < 3; ++i) {
     const Timer &t = timers_[i];
-    if (!counts_system_clock(i) || is_paused_by_sync(i)) {
-      continue; // clocked by HBlank/dot edges, which the scheduler owns
+    if (!counts_time(i) || is_paused_by_sync(i)) {
+      continue; // clocked by HBlank edges, which the scheduler owns
     }
     if (!t.irq_repeat() && t.one_shot_done) {
       continue;
@@ -295,13 +336,6 @@ u32 Timers::cycles_until_irq() const {
 void Timers::hblank_pulse() {
   hblank_active_ = true;
   process_sync_event(0, true);
-
-  // Timer 0 source 1/3 is not fully dot-clock accurate yet; use one tick
-  // per HBlank pulse to keep BIOS timing from stalling.
-  const u8 t0_source = timers_[0].clock_source();
-  if (t0_source == 1 || t0_source == 3) {
-    add_ticks(0, 1);
-  }
 
   // Timer 1 source 1/3 is HBlank clock.
   const u8 t1_source = timers_[1].clock_source();
