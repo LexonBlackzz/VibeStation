@@ -3,6 +3,7 @@
 #include "core/gte.h"
 #include "core/mdec.h"
 #include "core/system.h"
+#include "core/timer.h"
 #include "core/types.h"
 
 #include <algorithm>
@@ -250,6 +251,85 @@ void test_timer_dot_clock() {
   const u32 split = sys->read16(kTimer0Count);
   report("timer0_dot_clock_resolution_change", split >= 3849u && split <= 3851u,
          format("got=%u expected=3850", split));
+}
+
+// ps1-tests' "timers": with target 10 the console reads 10 as often as 1..9
+// and reads 0 twice as often, so the counter takes 12 cycles to come round.
+void test_timer_target_is_visible() {
+  auto sys = make_system();
+  sys->write16(0x1F801124u, 0x0008u);
+  sys->write16(0x1F801128u, 10u);
+  int seen[16] = {};
+  for (int i = 0; i < 1200; ++i) {
+    run_cycles(*sys, 1u);
+    ++seen[sys->read16(0x1F801120u) & 15u];
+  }
+  bool pass = std::abs(seen[0] - 200) <= 2 && seen[11] == 0;
+  for (int value = 1; value <= 10; ++value) {
+    pass = pass && std::abs(seen[value] - 100) <= 1;
+  }
+  report("timer_target_value_is_visible", pass,
+         format("0:%d 1:%d 9:%d 10:%d 11:%d console=200,100,100,100,0", seen[0],
+                seen[1], seen[9], seen[10], seen[11]));
+
+  // timer-dump clocks timer 0 by hand: with target 4 or 5 the reset does not
+  // cost a tick, it follows the target within a few CPU cycles.
+  sys = make_system();
+  sys->write16(0x1F801124u, 0x0208u); // system clock / 8
+  sys->write16(0x1F801128u, 5u);
+  run_cycles(*sys, 40u);
+  const u32 at_target = sys->read16(0x1F801120u);
+  run_cycles(*sys, 4u);
+  const u32 after = sys->read16(0x1F801120u);
+  run_cycles(*sys, 36u + 40u * 7u);
+  const u32 later = sys->read16(0x1F801120u);
+  report("timer_slow_clock_keeps_its_period",
+         at_target == 5u && after == 0u && later == 5u,
+         format("%u %u %u console=5 0 5", at_target, after, later));
+}
+
+// ps1-tests' "timers", timer 0 synced to HBlank. `counted` is the highest value
+// the console read before the blank ended, one sample (123 cycles) earlier.
+void test_timer_hblank_sync() {
+  struct Row {
+    int width;
+    u32 gp1_mode;
+    u32 range;
+    u32 counted;
+  };
+  constexpr Row kRows[] = {{320, 0x01u, 0xA00u, 528u},
+                           {368, 0x40u, 0xA80u, 448u},
+                           {512, 0x02u, 0xA00u, 450u},
+                           {640, 0x03u, 0xA00u, 522u}};
+  bool pause = true;
+  bool only = true;
+  std::string detail;
+  for (const Row &row : kRows) {
+    auto sys = make_system();
+    sys->write32(kGp1, 0x08000000u | row.gp1_mode);
+    sys->write32(kGp1, 0x06000000u | 0x258u | ((0x258u + row.range) << 12));
+    // Mode 0 stops the counter during the blank.
+    Timers timers;
+    timers.init(sys.get());
+    timers.write(0x4u, 0x0001u);
+    timers.start_hblank();
+    timers.advance(2000u);
+    const u32 blank = 2000u - timers.read(0x0u);
+    pause = pause && blank >= row.counted && blank < row.counted + 123u;
+    // Mode 2 counts during the blank only and reads 0 from then on.
+    timers.write(0x4u, 0x0005u);
+    timers.start_hblank();
+    timers.advance(row.counted);
+    const u32 inside = timers.read(0x0u);
+    timers.advance(123u);
+    const u32 outside = timers.read(0x0u);
+    timers.advance(700u);
+    only = only && inside == row.counted && outside == 0u &&
+           timers.read(0x0u) == 0u;
+    detail += format("%d:%u/%u+ ", row.width, blank, row.counted);
+  }
+  report("timer0_pauses_for_the_whole_hblank", pause, detail);
+  report("timer0_counts_only_during_hblank", only);
 }
 
 // ── SPU ────────────────────────────────────────────────────────────────
@@ -1053,6 +1133,8 @@ int run_hw_accuracy_tests() {
   test_gte_console_vectors();
   test_mdec_console_output();
   test_timer_dot_clock();
+  test_timer_target_is_visible();
+  test_timer_hblank_sync();
   test_spu_volume_sweep();
   test_spu_repeat_address();
   test_spu_capture_buffers();

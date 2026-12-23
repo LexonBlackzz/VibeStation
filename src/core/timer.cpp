@@ -14,6 +14,7 @@ void Timers::reset() {
     t.mode |= (1u << 10);
   }
   hblank_active_ = false;
+  hblank_cycles_left_ = 0;
   vblank_active_ = false;
   timer0_dot_cycle_remainder_ = 0;
   timer2_sysclk8_cycle_remainder_ = 0;
@@ -58,6 +59,7 @@ void Timers::write(u32 offset, u32 value) {
   switch (reg) {
   case 0x0:
     t.counter = value & 0xFFFFu;
+    t.restart_cycles_left = 0;
     if (timer == 0) {
       timer0_dot_cycle_remainder_ = 0;
     } else if (timer == 2) {
@@ -76,6 +78,7 @@ void Timers::write(u32 offset, u32 value) {
     t.one_shot_done = false;
     t.sync_released = false;
     t.irq_pulse_cycles_left = 0;
+    t.restart_cycles_left = 0;
     if (timer == 0) {
       timer0_dot_cycle_remainder_ = 0;
     } else if (timer == 2) {
@@ -153,6 +156,10 @@ bool Timers::counts_dots(int index) const {
   return index == 0 && (timers_[0].clock_source() & 1u) != 0u;
 }
 
+bool Timers::counts_cycles(int index) const {
+  return counts_time(index) && !counts_dots(index) && !counts_eighths(index);
+}
+
 u32 Timers::dot_period() const {
   // GPU clocks per pixel for 256, 320, 512, 640 and 368 pixels.
   static constexpr u32 kDividers[] = {10u, 8u, 5u, 4u, 7u};
@@ -186,7 +193,11 @@ void Timers::apply_ticks_to_event(int index, u32 ticks) {
   const bool overflow_hit = ticks == ticks_to_overflow(t);
   handle_timer_event(t, index, target_hit, overflow_hit);
   if (target_hit && t.reset_on_target() && t.target > 0) {
-    t.counter = 0;
+    // ps1-tests' "timers" and "timer-dump": the target itself can be read. A
+    // counter of CPU cycles then loses one more cycle at 0, a slower one does
+    // not lose a tick.
+    t.counter = t.target;
+    t.restart_cycles_left = counts_cycles(index) ? 2u : 1u;
   } else {
     t.counter = (t.counter + ticks) & 0xFFFFu;
   }
@@ -225,7 +236,11 @@ void Timers::advance_timer(int index, u32 cycles) {
     if (t.irq_pulse_cycles_left != 0) {
       step = std::min(step, t.irq_pulse_cycles_left);
     }
-    const bool counting = timed && !is_paused_by_sync(index);
+    const bool restarting = t.restart_cycles_left != 0;
+    if (restarting) {
+      step = 1u;
+    }
+    const bool counting = timed && !restarting && !is_paused_by_sync(index);
     bool at_event = false;
     if (counting) {
       const u32 event_ticks =
@@ -258,6 +273,10 @@ void Timers::advance_timer(int index, u32 cycles) {
         t.mode |= (1u << 10);
       }
     }
+    if (restarting) {
+      --t.restart_cycles_left;
+      t.counter = 0;
+    }
 
     if (!counting) {
       continue;
@@ -273,7 +292,7 @@ void Timers::advance_timer(int index, u32 cycles) {
     const bool irq_possible =
         t.irq_on_target() && (t.irq_repeat() || !t.one_shot_done);
     if (remaining > 0 && !irq_possible && t.irq_pulse_cycles_left == 0 &&
-        t.reset_on_target() && t.target > 0 && t.counter == 0) {
+        t.restart_cycles_left != 0) {
       if (dots) {
         const u64 period_units = static_cast<u64>(t.target) * dot_units;
         const u64 total = timer0_dot_cycle_remainder_ +
@@ -282,11 +301,14 @@ void Timers::advance_timer(int index, u32 cycles) {
           t.mode |= (1u << 11);
         }
         const u64 rest = total % period_units;
-        t.counter = static_cast<u32>(rest / dot_units);
+        // Less than a cycle past the target: that is still what it shows.
+        const bool at_target = rest < kDotUnitsPerCycle;
+        t.counter = at_target ? t.target : static_cast<u32>(rest / dot_units);
+        t.restart_cycles_left = at_target ? 1u : 0u;
         timer0_dot_cycle_remainder_ = static_cast<u32>(rest % dot_units);
         return;
       }
-      const u32 period = eighths ? t.target * 8u : t.target;
+      const u32 period = eighths ? t.target * 8u : t.target + 2u;
       if (remaining >= period) {
         t.mode |= (1u << 11); // at least one target hit is being skipped
       }
@@ -299,17 +321,43 @@ void Timers::advance(u32 cycles) {
   if (cycles == 0) {
     return;
   }
-  for (int i = 0; i < 3; ++i) {
-    advance_timer(i, cycles);
+  // HBlank ends inside a line, and only timer 0 can tell.
+  u32 rest = cycles;
+  while (hblank_active_ && rest > 0) {
+    const u32 step = std::min(rest, hblank_cycles_left_);
+    advance_timer(0, step);
+    rest -= step;
+    hblank_cycles_left_ -= step;
+    if (hblank_cycles_left_ == 0) {
+      end_hblank();
+    }
   }
+  if (rest > 0) {
+    advance_timer(0, rest);
+  }
+  advance_timer(1, cycles);
+  advance_timer(2, cycles);
 }
 
 u32 Timers::cycles_until_irq() const {
   u32 best = kNoEvent;
   for (int i = 0; i < 3; ++i) {
-    const Timer &t = timers_[i];
-    if (!counts_time(i) || is_paused_by_sync(i)) {
+    Timer t = timers_[i];
+    if (!counts_time(i)) {
       continue; // clocked by HBlank edges, which the scheduler owns
+    }
+    u32 wait = 0;
+    if (is_paused_by_sync(i)) {
+      if (i != 0 || !hblank_active_) {
+        continue; // released by an edge
+      }
+      wait = hblank_cycles_left_;
+    }
+    if (t.restart_cycles_left != 0) {
+      t.counter = 0;
+      if (counts_cycles(i)) {
+        wait = std::max(wait, t.restart_cycles_left);
+      }
     }
     if (!t.irq_repeat() && t.one_shot_done) {
       continue;
@@ -328,13 +376,21 @@ u32 Timers::cycles_until_irq() const {
     if (ticks == kNoEvent) {
       continue;
     }
-    best = std::min(best, cycles_for_ticks(i, ticks));
+    best = std::min(best, wait + cycles_for_ticks(i, ticks));
   }
   return best;
 }
 
-void Timers::hblank_pulse() {
+u32 Timers::hblank_cycles() const {
+  const DisplayMode &display = sys_->gpu().display_mode();
+  const u32 line = display.is_pal ? 3406u : 3413u; // GPU clocks
+  const u32 shown = display.x2 > display.x1 ? display.x2 - display.x1 : 0u;
+  return std::max(1u, (line - std::min(line, shown)) * 7u / kDotUnitsPerCycle);
+}
+
+void Timers::start_hblank() {
   hblank_active_ = true;
+  hblank_cycles_left_ = hblank_cycles();
   process_sync_event(0, true);
 
   // Timer 1 source 1/3 is HBlank clock.
@@ -342,8 +398,11 @@ void Timers::hblank_pulse() {
   if (t1_source == 1 || t1_source == 3) {
     add_ticks(1, 1);
   }
+}
 
+void Timers::end_hblank() {
   hblank_active_ = false;
+  hblank_cycles_left_ = 0;
   process_sync_event(0, false);
 }
 
@@ -405,12 +464,13 @@ void Timers::process_sync_event(int index, bool active) {
     // latter incorrectly includes an entire blank period in mode 1.
     if (active) {
       t.counter = 0;
+      t.restart_cycles_left = 0;
     }
     break;
   case 2:
-    if (active) {
-      t.counter = 0;
-    }
+    // The counter only runs during the blank and reads 0 from its end on.
+    t.counter = 0;
+    t.restart_cycles_left = 0;
     break;
   case 3:
     // Mode 3 pauses only until the first blanking edge.  The counter is

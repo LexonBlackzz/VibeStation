@@ -2114,7 +2114,7 @@ void System::run_frame(bool sample_display_diag, bool skip_spu_for_turbo) {
             start_timers = std::chrono::high_resolution_clock::now();
         }
         sync_timers(scanline_end);
-        timers_.hblank_pulse();
+        timers_.start_hblank();
         if (profile_detailed) {
             const auto end_timers = std::chrono::high_resolution_clock::now();
             add_timers_time(

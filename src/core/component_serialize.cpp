@@ -128,8 +128,10 @@ void Timers::save_state(std::vector<u8>& buf) const {
     write_val(static_cast<u8>(t.one_shot_done));
     write_val(static_cast<u8>(t.sync_released));
     write_val(t.irq_pulse_cycles_left);
+    write_val(t.restart_cycles_left);
   }
   write_val(static_cast<u8>(hblank_active_));
+  write_val(hblank_cycles_left_);
   write_val(static_cast<u8>(vblank_active_));
   write_val(timer0_dot_cycle_remainder_);
   write_val(timer2_sysclk8_cycle_remainder_);
@@ -146,8 +148,10 @@ void Timers::restore_state(const u8*& pos, size_t& remaining) {
     { u8 v; read_val(v); t.one_shot_done = v != 0; }
     { u8 v; read_val(v); t.sync_released = v != 0; }
     read_val(t.irq_pulse_cycles_left);
+    read_val(t.restart_cycles_left);
   }
   { u8 v; read_val(v); hblank_active_ = v != 0; }
+  read_val(hblank_cycles_left_);
   { u8 v; read_val(v); vblank_active_ = v != 0; }
   read_val(timer0_dot_cycle_remainder_);
   read_val(timer2_sysclk8_cycle_remainder_);

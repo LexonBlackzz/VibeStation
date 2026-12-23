@@ -135,7 +135,8 @@ bool timers_equal(System &a, System &b) {
     const Timer &tb = b.debug_timer(i);
     if (ta.counter != tb.counter || ta.mode != tb.mode || ta.target != tb.target ||
         ta.one_shot_done != tb.one_shot_done ||
-        ta.irq_pulse_cycles_left != tb.irq_pulse_cycles_left) {
+        ta.irq_pulse_cycles_left != tb.irq_pulse_cycles_left ||
+        ta.restart_cycles_left != tb.restart_cycles_left) {
       return false;
     }
     if (a.irq().request_count(timer_irq(i)) != b.irq().request_count(timer_irq(i))) {
@@ -630,8 +631,8 @@ void test_sio_additivity_and_deadline() {
 // ── Scheduler integration ──────────────────────────────────────────────
 
 // Runs `run_frame` on a tiny spin loop in RAM with a repeating timer IRQ armed
-// (masked): the IRQ count must be exactly floor(elapsed / period) at the frame
-// edge, however the run is sliced, and frame length must not drift.
+// (masked): the IRQ count at the frame edge must be exact, however the run is
+// sliced, and frame length must not drift.
 void test_frame_scheduler_exact(CpuExecutionMode mode, const char *name) {
   auto sys = make_system();
   g_cpu_execution_mode_cli_override = true;
@@ -648,9 +649,12 @@ void test_frame_scheduler_exact(CpuExecutionMode mode, const char *name) {
   sys->cpu().notify_cpu_backend_frame(1);
   sys->rebase_scheduler_clock();
 
-  constexpr u32 kPeriod = 997;
+  // A counter of CPU cycles comes round every target + 2 cycles, and hits its
+  // target for the first time after `target` cycles.
+  constexpr u32 kTarget = 997;
+  constexpr u32 kPeriod = kTarget + 2u;
   sys->write32(timer_reg(2, 4), (1u << 3) | (1u << 4) | (1u << 6));
-  sys->write32(timer_reg(2, 8), kPeriod);
+  sys->write32(timer_reg(2, 8), kTarget);
   const u64 t0 = now(*sys);
   const u64 irq0 = sys->irq().request_count(Interrupt::Timer2);
   const u64 edge0 = sys->debug_frame_edge_cycle();
@@ -660,7 +664,7 @@ void test_frame_scheduler_exact(CpuExecutionMode mode, const char *name) {
   }
   const u64 edge1 = sys->debug_frame_edge_cycle();
   const u64 irqs = sys->irq().request_count(Interrupt::Timer2) - irq0;
-  const u64 expected_irqs = (edge1 - t0) / kPeriod;
+  const u64 expected_irqs = (edge1 - t0 + 2u) / kPeriod;
   // The CPU may overshoot an edge by less than one instruction; it must not
   // accumulate: total run length tracks the nominal edges within a few cycles.
   const u64 cpu_span = now(*sys) - t0;

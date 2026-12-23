@@ -18,6 +18,9 @@ struct Timer {
   // Remaining CPU cycles until the bit-10 "IRQ request" line returns high
   // after a pulse-mode IRQ; 0 = no pulse pending.
   u32 irq_pulse_cycles_left = 0;
+  // Nonzero from the moment a reset-on-target counter reaches its target until
+  // it counts again: it shows the target for one CPU cycle, then 0.
+  u32 restart_cycles_left = 0;
 
   // Mode register bits:
   // 0     : Sync enable
@@ -67,7 +70,9 @@ public:
   u32 cycles_until_irq() const;
   // Width of the bit-10 IRQ-request pulse in pulse mode (mode bit 7 = 0).
   static constexpr u32 kIrqPulseCycles = 4u;
-  void hblank_pulse();
+  // The beam leaves the display range. HBlank ends by itself, after the part of
+  // the line that GP1(06h) leaves outside the picture.
+  void start_hblank();
   // Timer 0 counts pixels: its rate follows the GPU's horizontal resolution,
   // so the timers must be synced before that changes.
   bool uses_dot_clock() const { return counts_dots(0); }
@@ -92,6 +97,7 @@ private:
   System *sys_ = nullptr;
   Timer timers_[3];
   bool hblank_active_ = false;
+  u32 hblank_cycles_left_ = 0;
   bool vblank_active_ = false;
   // Fraction of a pixel already counted, in 1/7 GPU clocks (the GPU runs at
   // 11/7 of the CPU clock).
@@ -103,6 +109,10 @@ private:
   static u32 ticks_to_overflow(const Timer &t);
   // CPU cycles until the timer has produced `ticks` more ticks.
   u32 cycles_for_ticks(int index, u32 ticks) const;
+  // True when the timer counts CPU cycles directly.
+  bool counts_cycles(int index) const;
+  u32 hblank_cycles() const;
+  void end_hblank();
   // True when the timer advances with CPU time (not with HBlank edges).
   bool counts_time(int index) const;
   bool counts_dots(int index) const;
