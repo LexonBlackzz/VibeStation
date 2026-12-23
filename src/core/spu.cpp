@@ -875,13 +875,15 @@ void Spu::reset() {
   irq_addr_ = 0;
   transfer_addr_ = 0;
   transfer_busy_cycles_ = 0;
-  capture_half_ = 0;
+  capture_pos_ = 0;
   pitch_mod_mask_ = 0;
   noise_on_mask_ = 0;
   reverb_on_mask_ = 0;
   endx_mask_ = 0;
   master_vol_l_ = 0x3FFF;
   master_vol_r_ = 0x3FFF;
+  master_sweep_counter_l_ = 0;
+  master_sweep_counter_r_ = 0;
   reverb_depth_l_ = 0;
   reverb_depth_r_ = 0;
   cd_vol_l_ = 0;
@@ -1137,6 +1139,10 @@ u16 Spu::read16(u32 offset) const {
     return static_cast<u16>((endx_mask_ >> 16) & 0x00FFu);
   case 0x1AA:
     return spucnt_;
+  case 0x1B8:
+    return static_cast<u16>(master_vol_l_);
+  case 0x1BA:
+    return static_cast<u16>(master_vol_r_);
   case 0x1AE: {
     const u16 spucnt_eff = spucnt_effective();
     u16 stat = static_cast<u16>((spucnt_eff & 0x3Fu) | (spustat_ & 0x0040u));
@@ -1145,7 +1151,7 @@ u16 Spu::read16(u32 offset) const {
     stat |= static_cast<u16>(transfer_mode == 2u ? 1u : 0u) << 8;
     stat |= static_cast<u16>(transfer_mode == 3u ? 1u : 0u) << 9;
     stat |= static_cast<u16>(transfer_busy_cycles_ > 0u ? 1u : 0u) << 10;
-    stat |= static_cast<u16>(capture_half_ & 0x1u) << 11;
+    stat |= static_cast<u16>((capture_pos_ >> 8) & 0x1u) << 11;
     return stat;
   }
   default:
@@ -1165,10 +1171,10 @@ u16 Spu::read16(u32 offset) const {
     const u32 lane = rel & 0x3u;
     if (voice >= 0 && voice < NUM_VOICES) {
       if (lane == 0u) {
-        return static_cast<u16>(voices_[voice].current_vol_l);
+        return static_cast<u16>(voices_[voice].sweep_vol_l);
       }
       if (lane == 2u) {
-        return static_cast<u16>(voices_[voice].current_vol_r);
+        return static_cast<u16>(voices_[voice].sweep_vol_r);
       }
     }
     return 0;
@@ -1252,9 +1258,11 @@ void Spu::write16(u32 offset, u16 value) {
 
   if (offset < 0x180u && (offset % VOICE_REG_STRIDE) == 0xEu) {
     const int voice = static_cast<int>(offset / VOICE_REG_STRIDE);
-    if (voice >= 0 && voice < NUM_VOICES) {
+    // A replacement sample loops inside its own buffer, not in SPU RAM.
+    if (voice >= 0 && voice < NUM_VOICES && !voices_[voice].use_replacement_sample) {
       voices_[voice].repeat_addr =
           (static_cast<u32>(value) * 8u) & static_cast<u32>(SPU_RAM_MASK);
+      voices_[voice].repeat_locked = true;
     }
   }
 
@@ -1309,10 +1317,15 @@ void Spu::write16(u32 offset, u16 value) {
 
   switch (offset) {
   case 0x180:
-    master_vol_l_ = decode_fixed_volume_q15(value);
+    // A sweep starts from whatever the volume is now.
+    if ((value & 0x8000u) == 0u) {
+      master_vol_l_ = decode_fixed_volume_q15(value);
+    }
     break;
   case 0x182:
-    master_vol_r_ = decode_fixed_volume_q15(value);
+    if ((value & 0x8000u) == 0u) {
+      master_vol_r_ = decode_fixed_volume_q15(value);
+    }
     break;
   // vLOUT/vROUT are plain signed volumes, not sweep-capable ones like the
   // master volume: the BIOS writes 0x5EBC, which as a sweep-style fixed
@@ -1610,7 +1623,14 @@ void Spu::key_on_voice(int voice) {
     ++audio_diag_.kon_retrigger_events;
   }
 
+  // Key-on restarts the sample and envelope but leaves the volume alone, so a
+  // sweep carries on from its current level.
+  const VoiceState previous = vs;
   vs = VoiceState{};
+  vs.sweep_vol_l = previous.sweep_vol_l;
+  vs.sweep_vol_r = previous.sweep_vol_r;
+  vs.sweep_counter_l = previous.sweep_counter_l;
+  vs.sweep_counter_r = previous.sweep_counter_r;
   vs.key_on = true;
   const u32 base = static_cast<u32>(voice) * VOICE_REG_STRIDE;
   if (replacement_sample_enabled_ && !replacement_sample_.empty()) {
@@ -2084,8 +2104,13 @@ bool Spu::decode_adpcm_block(int voice) {
     vs.addr = (block_addr + 16u) & SPU_RAM_MASK;
   }
 
-  if ((flags & 0x04u) != 0u) {
+  if ((flags & 0x04u) != 0u && !vs.repeat_locked) {
     vs.repeat_addr = block_addr;
+    if (!vs.use_replacement_sample) {
+      // The register follows the marker, and keeps it for the next key-on.
+      regs_[(static_cast<u32>(voice) * VOICE_REG_STRIDE + 0xEu) / 2u] =
+          static_cast<u16>(block_addr / 8u);
+    }
   }
   if ((flags & 0x01u) != 0u) {
     ++audio_diag_.end_flag_events;
@@ -2191,30 +2216,84 @@ s16 Spu::apply_envelope(s16 sample, const VoiceState &voice) const {
   return sat16(out);
 }
 
-s32 Spu::decode_sweep_step(u16 raw, s16 current) const {
-  const bool exponential = (raw & 0x4000u) != 0u;
-  const bool decreasing = (raw & 0x2000u) != 0u;
-  const u8 shift = static_cast<u8>((raw >> 2) & 0x1Fu);
-  const u8 step = static_cast<u8>(raw & 0x3u);
+// One sample of a volume sweep. Same rate generator as the ADSR envelope:
+// rates below 44 step by a larger amount every sample, rates from 48 up step
+// only every 2^n samples.
+void Spu::tick_volume_sweep(u16 control, s16 &level, u16 &counter) {
+  const bool exponential = (control & 0x4000u) != 0u;
+  const bool decreasing = (control & 0x2000u) != 0u;
+  const bool phase_bit = (control & 0x1000u) != 0u;
+  // An exponential decrease moves toward zero from either side.
+  const bool toward_zero = exponential && decreasing;
+  const bool negative = phase_bit && !toward_zero;
+  const u8 rate = static_cast<u8>(control & 0x7Fu);
 
-  s32 delta = adsr_step_base(step, decreasing);
-  delta <<= std::max(0, 11 - static_cast<int>(shift));
-  if (exponential && !decreasing && current > 0x6000) {
-    delta >>= 2;
+  if (decreasing && !(toward_zero && phase_bit) &&
+      (level == 0 || (level < 0) != negative)) {
+    level = 0;
+    return;
   }
-  if (exponential && decreasing) {
-    delta = (delta * static_cast<s32>(current)) / 0x8000;
+
+  s32 step = adsr_step_base(static_cast<u8>(rate & 0x3u), decreasing != negative);
+  u32 counter_inc = 0x8000u;
+  if (rate < 44u) {
+    step *= 1 << (11 - (rate >> 2));
+  } else if (rate >= 48u) {
+    counter_inc >>= (rate >> 2) - 11u;
   }
-  return static_cast<s32>(current) + delta;
+  if (toward_zero) {
+    step = (step * static_cast<s32>(level)) >> 15;
+  } else if (exponential) {
+    const s32 magnitude = negative ? ~static_cast<s32>(level) : level;
+    if (magnitude >= 0x6000) {
+      if (rate < 40u) {
+        step >>= 2;
+      } else if (rate >= 44u) {
+        counter_inc >>= 2;
+      } else {
+        step >>= 1;
+        counter_inc >>= 1;
+      }
+    }
+  }
+  if (counter_inc == 0u && rate < 0x7Fu) {
+    counter_inc = 1u;
+  }
+
+  const u32 sum = static_cast<u32>(counter) + counter_inc;
+  if (sum < 0x8000u) {
+    counter = static_cast<u16>(sum);
+    return;
+  }
+  counter = 0;
+  s32 next = static_cast<s32>(level) + step;
+  if (decreasing && !toward_zero) {
+    next = negative ? std::min(next, 0) : std::max(next, 0);
+  }
+  level = sat16(next);
 }
 
 void Spu::tick_global_sweeps() {
-  if ((regs_[0x180u / 2u] & 0x8000u) != 0u) {
-    master_vol_l_ = sat16(decode_sweep_step(regs_[0x180u / 2u], master_vol_l_));
+  const u16 left = regs_[0x180u / 2u];
+  const u16 right = regs_[0x182u / 2u];
+  if ((left & 0x8000u) != 0u) {
+    tick_volume_sweep(left, master_vol_l_, master_sweep_counter_l_);
   }
-  if ((regs_[0x182u / 2u] & 0x8000u) != 0u) {
-    master_vol_r_ = sat16(decode_sweep_step(regs_[0x182u / 2u], master_vol_r_));
+  if ((right & 0x8000u) != 0u) {
+    tick_volume_sweep(right, master_vol_r_, master_sweep_counter_r_);
   }
+}
+
+// The SPU records CD audio and the output of voices 1 and 3 into the first
+// 4 KB of its RAM, for games to read back (visualisers, lip sync) or to time
+// themselves against with the SPU IRQ.
+void Spu::write_capture_buffers(s16 cd_l, s16 cd_r, s16 voice1, s16 voice3) {
+  const u32 offset = static_cast<u32>(capture_pos_) * 2u;
+  write_spu_s16(0x000u + offset, cd_l, false);
+  write_spu_s16(0x400u + offset, cd_r, false);
+  write_spu_s16(0x800u + offset, voice1, false);
+  write_spu_s16(0xC00u + offset, voice3, false);
+  capture_pos_ = static_cast<u16>((capture_pos_ + 1u) & 0x1FFu);
 }
 
 s16 Spu::next_noise_sample() {
@@ -3128,7 +3207,6 @@ void Spu::tick(u32 cycles) {
       (xa_prefill_frames > 0u) ? std::max<size_t>(1u, xa_prefill_frames / 2u) : 0u;
   for (int s = 0; s < samples_to_generate; ++s) {
     ++sample_clock_;
-    capture_half_ ^= 1u;
     apply_pending_key_strobes();
     tick_global_sweeps();
 
@@ -3145,6 +3223,20 @@ void Spu::tick(u32 cycles) {
 
     for (int v = 0; v < NUM_VOICES; ++v) {
       VoiceState &vs = voices_[v];
+      const u32 base = static_cast<u32>(v) * VOICE_REG_STRIDE;
+      const u16 vol_l_reg = regs_[(base + 0x0u) / 2u];
+      const u16 vol_r_reg = regs_[(base + 0x2u) / 2u];
+      // Volumes run whether or not the voice is sounding.
+      if ((vol_l_reg & 0x8000u) != 0u) {
+        tick_volume_sweep(vol_l_reg, vs.sweep_vol_l, vs.sweep_counter_l);
+      } else {
+        vs.sweep_vol_l = decode_fixed_volume_q15(vol_l_reg);
+      }
+      if ((vol_r_reg & 0x8000u) != 0u) {
+        tick_volume_sweep(vol_r_reg, vs.sweep_vol_r, vs.sweep_counter_r);
+      } else {
+        vs.sweep_vol_r = decode_fixed_volume_q15(vol_r_reg);
+      }
       if (vs.phase == VoiceState::AdsrPhase::Off) {
         vs.current_vol_l = 0;
         vs.current_vol_r = 0;
@@ -3156,27 +3248,9 @@ void Spu::tick(u32 cycles) {
       const bool use_noise = (noise_on_mask_ & (1u << v)) != 0u;
       seed_gaussian_history(v);
 
-      const u32 base = static_cast<u32>(v) * VOICE_REG_STRIDE;
       const u16 pitch_raw = regs_[(base + 0x4u) / 2u];
-      const u16 vol_l_reg = regs_[(base + 0x0u) / 2u];
-      const u16 vol_r_reg = regs_[(base + 0x2u) / 2u];
-
-      float voice_vol_l = 0.0f;
-      float voice_vol_r = 0.0f;
-      if ((vol_l_reg & 0x8000u) != 0u) {
-        vs.sweep_vol_l = sat16(decode_sweep_step(vol_l_reg, vs.sweep_vol_l));
-        voice_vol_l = q15_to_float(vs.sweep_vol_l);
-      } else {
-        vs.sweep_vol_l = decode_fixed_volume_q15(vol_l_reg);
-        voice_vol_l = q15_to_float(vs.sweep_vol_l);
-      }
-      if ((vol_r_reg & 0x8000u) != 0u) {
-        vs.sweep_vol_r = sat16(decode_sweep_step(vol_r_reg, vs.sweep_vol_r));
-        voice_vol_r = q15_to_float(vs.sweep_vol_r);
-      } else {
-        vs.sweep_vol_r = decode_fixed_volume_q15(vol_r_reg);
-        voice_vol_r = q15_to_float(vs.sweep_vol_r);
-      }
+      const float voice_vol_l = q15_to_float(vs.sweep_vol_l);
+      const float voice_vol_r = q15_to_float(vs.sweep_vol_r);
 
       u32 step = static_cast<u32>(pitch_raw);
       if (v > 0 && ((pitch_mod_mask_ & (1u << v)) != 0u)) {
@@ -3269,6 +3343,8 @@ void Spu::tick(u32 cycles) {
       }
     }
 
+    s16 capture_cd_l = 0;
+    s16 capture_cd_r = 0;
     if ((spucnt_eff & 0x0001u) != 0u) {
       auto to_s16 = [](float v) -> s16 {
         const s32 s = static_cast<s32>(std::lround(v * 32768.0f));
@@ -3353,6 +3429,8 @@ void Spu::tick(u32 cycles) {
         ++audio_diag_.cd_frames_mixed;
       }
 
+      capture_cd_l = to_s16(cd_l); // before the CD volume is applied
+      capture_cd_r = to_s16(cd_r);
       const float cd_mix_l = cd_l * q15_to_float(cd_vol_l_);
       const float cd_mix_r = cd_r * q15_to_float(cd_vol_r_);
       dry_l += cd_mix_l;
@@ -3363,6 +3441,7 @@ void Spu::tick(u32 cycles) {
         rev_send_r += cd_mix_r;
       }
     }
+    write_capture_buffers(capture_cd_l, capture_cd_r, mod_source[1], mod_source[3]);
 
     if (track_sample_diag) {
       audio_diag_.peak_dry_l = std::max(audio_diag_.peak_dry_l, std::abs(dry_l));

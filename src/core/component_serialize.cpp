@@ -552,6 +552,9 @@ void Spu::save_state(std::vector<u8>& buf) const {
     write_val(v.current_vol_r);
     write_val(v.sweep_vol_l);
     write_val(v.sweep_vol_r);
+    write_val(v.sweep_counter_l);
+    write_val(v.sweep_counter_r);
+    write_val(v.repeat_locked);
     write_val(static_cast<u32>(v.phase));
     write_val(v.env_level);
     write_val(v.sustain_level);
@@ -579,7 +582,7 @@ void Spu::save_state(std::vector<u8>& buf) const {
   write_val(irq_addr_);
   write_val(transfer_addr_);
   write_val(transfer_busy_cycles_);
-  write_val(capture_half_);
+  write_val(capture_pos_);
 
   write_val(pitch_mod_mask_);
   write_val(noise_on_mask_);
@@ -588,6 +591,8 @@ void Spu::save_state(std::vector<u8>& buf) const {
 
   write_val(master_vol_l_);
   write_val(master_vol_r_);
+  write_val(master_sweep_counter_l_);
+  write_val(master_sweep_counter_r_);
   write_val(reverb_depth_l_);
   write_val(reverb_depth_r_);
   write_val(cd_vol_l_);
@@ -645,6 +650,9 @@ void Spu::restore_state(const u8*& pos, size_t& remaining) {
     read_val(v.current_vol_r);
     read_val(v.sweep_vol_l);
     read_val(v.sweep_vol_r);
+    read_val(v.sweep_counter_l);
+    read_val(v.sweep_counter_r);
+    read_val(v.repeat_locked);
     { u32 sv; read_val(sv); v.phase = static_cast<VoiceState::AdsrPhase>(sv); }
     read_val(v.env_level);
     read_val(v.sustain_level);
@@ -672,7 +680,7 @@ void Spu::restore_state(const u8*& pos, size_t& remaining) {
   read_val(irq_addr_);
   read_val(transfer_addr_);
   read_val(transfer_busy_cycles_);
-  read_val(capture_half_);
+  read_val(capture_pos_);
 
   read_val(pitch_mod_mask_);
   read_val(noise_on_mask_);
@@ -681,6 +689,8 @@ void Spu::restore_state(const u8*& pos, size_t& remaining) {
 
   read_val(master_vol_l_);
   read_val(master_vol_r_);
+  read_val(master_sweep_counter_l_);
+  read_val(master_sweep_counter_r_);
   read_val(reverb_depth_l_);
   read_val(reverb_depth_r_);
   read_val(cd_vol_l_);

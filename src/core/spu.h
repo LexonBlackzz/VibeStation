@@ -346,6 +346,11 @@ private:
     s16 current_vol_r = 0;
     s16 sweep_vol_l = 0;
     s16 sweep_vol_r = 0;
+    u16 sweep_counter_l = 0;
+    u16 sweep_counter_r = 0;
+    // The repeat register was written after key-on: it now overrides the
+    // sample's own loop-start markers until the next key-on.
+    bool repeat_locked = false;
 
     AdsrPhase phase = AdsrPhase::Off;
     u16 env_level = 0;
@@ -470,7 +475,8 @@ private:
   u32 irq_addr_ = 0;
   u32 transfer_addr_ = 0;
   u32 transfer_busy_cycles_ = 0;
-  u8 capture_half_ = 0;
+  // Sample index (0..511) into the four 1 KB capture buffers at 0x00000.
+  u16 capture_pos_ = 0;
 
   u32 pitch_mod_mask_ = 0;
   u32 noise_on_mask_ = 0;
@@ -479,6 +485,8 @@ private:
 
   s16 master_vol_l_ = 0x3FFF;
   s16 master_vol_r_ = 0x3FFF;
+  u16 master_sweep_counter_l_ = 0;
+  u16 master_sweep_counter_r_ = 0;
   s16 reverb_depth_l_ = 0;
   s16 reverb_depth_r_ = 0;
   s16 cd_vol_l_ = 0;
@@ -612,7 +620,8 @@ private:
   s16 interpolate_gaussian(const VoiceState &voice) const;
   s16 apply_envelope(s16 sample, const VoiceState &voice) const;
 
-  s32 decode_sweep_step(u16 raw, s16 current) const;
+  static void tick_volume_sweep(u16 control, s16 &level, u16 &counter);
+  void write_capture_buffers(s16 cd_l, s16 cd_r, s16 voice1, s16 voice3);
   void tick_global_sweeps();
   void tick_adsr(int voice, VoiceState &voice_state);
 
