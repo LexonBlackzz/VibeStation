@@ -588,6 +588,14 @@ public:
   u32 reg(int i) const { return gpr_[i]; }
   u64 cycle_count() const { return cycles_; }
   void add_cycle_penalty(u32 cycles);
+
+  // Read timing measured on a console (ps1-tests cpu/access-time): a load
+  // takes one cycle plus what the bus makes it wait.
+  static constexpr u32 kLoadCycles = 1u;
+  static constexpr u32 kRamReadWait = 4u;
+  static constexpr u32 kIoReadWait = 2u;
+  // Wait cycles of a read outside RAM. `phys` is a physical address.
+  static u32 device_read_wait(u32 phys, u32 bytes);
   CpuDebugState debug_state() const;
   void debug_set_state(const CpuDebugState &state);
   void debug_invalidate_icache_line(u32 addr);
@@ -675,7 +683,7 @@ private:
   u32 read_cop0_reg(u32 index) const;
   void write_cop0_reg(u32 index, u32 value);
   void raise_cop_unusable(u32 cop_index);
-  u32 cpu_data_read_penalty(u32 addr) const;
+  u32 cpu_data_read_penalty(u32 addr, u32 bytes) const;
   bool is_mapped_main_ram_addr(u32 addr) const;
   u32 cpu_data_write_penalty(u32 addr) const;
   static bool gte_data_reg_reads_result(u32 reg);

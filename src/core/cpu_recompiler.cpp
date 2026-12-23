@@ -662,6 +662,7 @@ u32 v5_pad_read16(System *sys, u32 phys, u32 resident_cycles) {
   sys->jit_begin_bus_access(phys, resident_cycles);
   const u32 value = static_cast<u32>(sys->read16(phys));
   sys->jit_end_bus_access();
+  sys->add_cpu_cycle_penalty(Cpu::device_read_wait(phys, 2u));
   return value | (sys->cpu_timing_boundary_requested() ? 0x20000u : 0u);
 }
 
@@ -672,6 +673,7 @@ u32 v4_bus_read8(System *sys, u32 phys, u32 resident_cycles) {
   sys->jit_begin_bus_access(phys, resident_cycles);
   const u32 value = static_cast<u32>(sys->read8(phys));
   sys->jit_end_bus_access();
+  sys->add_cpu_cycle_penalty(Cpu::device_read_wait(phys, 1u));
   return value;
 }
 
@@ -682,6 +684,7 @@ u32 v4_bus_read16(System *sys, u32 phys, u32 resident_cycles) {
   sys->jit_begin_bus_access(phys, resident_cycles);
   const u32 value = static_cast<u32>(sys->read16(phys));
   sys->jit_end_bus_access();
+  sys->add_cpu_cycle_penalty(Cpu::device_read_wait(phys, 2u));
   return value;
 }
 
@@ -692,6 +695,7 @@ u32 v4_bus_read32(System *sys, u32 phys, u32 resident_cycles) {
   sys->jit_begin_bus_access(phys, resident_cycles);
   const u32 value = sys->read32(phys);
   sys->jit_end_bus_access();
+  sys->add_cpu_cycle_penalty(Cpu::device_read_wait(phys, 4u));
   return value;
 }
 
@@ -4937,7 +4941,7 @@ V4NativeFn compile_v4_pending_delay_load(
     emit_v4_pgxp_word(code, reinterpret_cast<size_t>(&v4_pgxp_lw), load.rt,
                       0u);
   }
-  code.mov(code.r9d, 4u);
+  code.mov(code.r9d, Cpu::kRamReadWait);
   code.jmp(loaded);
 
   code.L(device);
@@ -5049,7 +5053,7 @@ V4NativeFn compile_v4_pending_delay_load(
 
   emit_finish_load_value(code, load, true);
 
-  code.add(code.ebx, 2u);
+  code.add(code.ebx, Cpu::kLoadCycles);
   code.add(code.ebx, code.r9d);
   code.inc(code.dword[
       code.r11 + static_cast<int>(offsetof(V4NativeState, memory_entries))]);
@@ -5635,11 +5639,6 @@ V4NativeFn compile_v4_pending_delay_control(
       control.op == V4ControlOp::Bgezl ||
       control.op == V4ControlOp::Bltzall ||
       control.op == V4ControlOp::Bgezall;
-  const bool primary_likely =
-      control.op == V4ControlOp::Beql ||
-      control.op == V4ControlOp::Bnel ||
-      control.op == V4ControlOp::Blezl ||
-      control.op == V4ControlOp::Bgtzl;
   const bool regimm_link =
       control.op == V4ControlOp::Bltzal ||
       control.op == V4ControlOp::Bgezal ||
@@ -5787,7 +5786,7 @@ V4NativeFn compile_v4_pending_delay_control(
         code.r11 +
         static_cast<int>(offsetof(V4NativeState, pending_branch_taken))],
         1u);
-    code.add(code.ebx, 2u);
+    code.inc(code.ebx);
     code.jmp(finish);
   }
 
@@ -5800,7 +5799,7 @@ V4NativeFn compile_v4_pending_delay_control(
         code.r11 +
         static_cast<int>(offsetof(V4NativeState, pending_branch_taken))],
         1u);
-    code.add(code.ebx, 2u);
+    code.inc(code.ebx);
     code.jmp(finish);
   }
 
@@ -5819,13 +5818,7 @@ V4NativeFn compile_v4_pending_delay_control(
       code.r11 +
       static_cast<int>(offsetof(V4NativeState, pending_branch_taken))],
       1u);
-  // Primary branch-likely opcodes 0x14..0x17 are one-cycle in the existing CPU
-  // timing model. REGIMM likely forms share the normal taken-branch cost.
-  if (primary_likely) {
-    code.inc(code.ebx);
-  } else {
-    code.add(code.ebx, 2u);
-  }
+  code.inc(code.ebx);
   code.jmp(finish);
 
   code.L(not_taken);
@@ -5974,7 +5967,7 @@ V4NativeFn compile_v4_budget_branch(
         code.r11 +
         static_cast<int>(offsetof(V4NativeState, pending_branch_taken))],
         1u);
-    code.add(code.ebx, 2u);
+    code.inc(code.ebx);
   } else if (control.op == V4ControlOp::Jr ||
              control.op == V4ControlOp::Jalr) {
     code.mov(code.dword[
@@ -5984,7 +5977,7 @@ V4NativeFn compile_v4_budget_branch(
         code.r11 +
         static_cast<int>(offsetof(V4NativeState, pending_branch_taken))],
         1u);
-    code.add(code.ebx, 2u);
+    code.inc(code.ebx);
   } else {
     code.test(code.edx, code.edx);
     code.jz(not_taken);
@@ -5995,7 +5988,7 @@ V4NativeFn compile_v4_budget_branch(
         code.r11 +
         static_cast<int>(offsetof(V4NativeState, pending_branch_taken))],
         1u);
-    code.add(code.ebx, 2u);
+    code.inc(code.ebx);
     code.jmp(selected);
 
     code.L(not_taken);
@@ -6119,14 +6112,7 @@ V4NativeFn compile_v4_likely_branch_head(
   code.mov(code.dword[
       code.r11 + static_cast<int>(offsetof(V4NativeState, pending_branch_pc))],
       branch_pc);
-  // Primary branch-likely opcodes 0x14..0x17 are one-cycle in the CPU timing model. The REGIMM
-  // likely forms (opcode 1, odd rt encodings) cost what a taken BcondZ costs: two cycles.
-  if (control.op == V4ControlOp::Beql || control.op == V4ControlOp::Bnel ||
-      control.op == V4ControlOp::Blezl || control.op == V4ControlOp::Bgtzl) {
-    code.inc(code.ebx);
-  } else {
-    code.add(code.ebx, 2u);
-  }
+  code.inc(code.ebx);
   code.dec(code.r12d);
   code.mov(code.dword[
       code.r11 + static_cast<int>(offsetof(V4NativeState, scheduler_yield))],
@@ -6271,14 +6257,14 @@ V4NativeFn compile_v4_branch(
     code.mov(code.dword[
         code.r11 + static_cast<int>(offsetof(V4NativeState, pc))],
         jump_target);
-    code.add(code.ebx, prefix_count + 3u);
+    code.add(code.ebx, prefix_count + 2u);
     code.mov(code.r14, reinterpret_cast<size_t>(links.taken));
   } else if (control.op == V4ControlOp::Jr ||
              control.op == V4ControlOp::Jalr) {
     code.mov(code.dword[
         code.r11 + static_cast<int>(offsetof(V4NativeState, pc))],
         code.edx);
-    code.add(code.ebx, prefix_count + 3u);
+    code.add(code.ebx, prefix_count + 2u);
   } else {
     Label not_taken, selected;
     code.test(code.edx, code.edx);
@@ -6286,7 +6272,7 @@ V4NativeFn compile_v4_branch(
     code.mov(code.dword[
         code.r11 + static_cast<int>(offsetof(V4NativeState, pc))],
         branch_target);
-    code.add(code.ebx, prefix_count + 3u);
+    code.add(code.ebx, prefix_count + 2u);
     code.mov(code.r14, reinterpret_cast<size_t>(links.taken));
     code.jmp(selected);
 
@@ -6430,7 +6416,7 @@ V4NativeFn compile_v4_guarded_delay_branch(
   code.mov(code.dword[
       code.r11 + static_cast<int>(offsetof(V4NativeState, pc))],
       branch_target);
-  code.add(code.ebx, 3u);
+  code.add(code.ebx, 2u);
   code.mov(code.r14, reinterpret_cast<size_t>(links.taken));
   code.jmp(selected);
 
@@ -6627,7 +6613,7 @@ V4NativeFn compile_v4_store_delay_branch(
   code.mov(code.dword[
       code.r11 + static_cast<int>(offsetof(V4NativeState, pc))],
       branch_target);
-  code.add(code.ebx, 2u);
+  code.inc(code.ebx);
   code.mov(code.r14, reinterpret_cast<size_t>(links.taken));
   code.jmp(selected);
   code.L(not_taken);
@@ -6828,7 +6814,7 @@ V4NativeFn compile_v4_load(
     emit_v4_pgxp_word(code, reinterpret_cast<size_t>(&v4_pgxp_lw), load.rt,
                       0u);
   }
-  code.mov(code.r9d, 4u);
+  code.mov(code.r9d, Cpu::kRamReadWait);
   code.jmp(loaded);
 
   code.L(hot_mmio16);
@@ -6863,7 +6849,7 @@ V4NativeFn compile_v4_load(
     code.shl(code.r8d, 16);
     code.sar(code.r8d, 16);
   }
-  code.xor_(code.r9d, code.r9d);
+  code.mov(code.r9d, Cpu::kIoReadWait);
   code.jmp(loaded);
 
   code.L(device);
@@ -6993,7 +6979,7 @@ V4NativeFn compile_v4_load(
   code.mov(code.dword[
       code.r11 + static_cast<int>(offsetof(V4NativeState, pc))],
       start_pc + (prefix_count + 1u) * 4u);
-  code.add(code.ebx, prefix_count + 2u);
+  code.add(code.ebx, prefix_count + Cpu::kLoadCycles);
   code.sub(code.r12d, prefix_count + 1u);
   code.inc(code.dword[
       code.r11 + static_cast<int>(offsetof(V4NativeState, memory_entries))]);
@@ -7087,7 +7073,7 @@ V4NativeFn compile_v4_load(
 
     // The load and any ALU tail have consumed their cycles. Keep the RAM
     // penalty in r9d until the branch direction selects its exact cost.
-    code.add(code.r9d, prefix_count + tail_count + 2u);
+    code.add(code.r9d, prefix_count + tail_count + Cpu::kLoadCycles);
 
     // Capture the branch operands before retiring the new load when the branch
     // is the immediate load-delay instruction.
@@ -7159,14 +7145,14 @@ V4NativeFn compile_v4_load(
       code.mov(code.dword[
           code.r11 + static_cast<int>(offsetof(V4NativeState, pc))],
           jump_target);
-      code.add(code.r9d, 3u);
+      code.add(code.r9d, 2u);
       code.mov(code.r14, reinterpret_cast<size_t>(links.taken));
     } else if (branch.op == V4ControlOp::Jr ||
                branch.op == V4ControlOp::Jalr) {
       code.mov(code.dword[
           code.r11 + static_cast<int>(offsetof(V4NativeState, pc))],
           code.r8d);
-      code.add(code.r9d, 3u);
+      code.add(code.r9d, 2u);
     } else {
       Label not_taken, selected;
       code.test(code.edx, code.edx);
@@ -7174,7 +7160,7 @@ V4NativeFn compile_v4_load(
       code.mov(code.dword[
           code.r11 + static_cast<int>(offsetof(V4NativeState, pc))],
           branch_target);
-      code.add(code.r9d, 3u);
+      code.add(code.r9d, 2u);
       code.mov(code.r14, reinterpret_cast<size_t>(links.taken));
       code.jmp(selected);
 
@@ -7201,7 +7187,7 @@ V4NativeFn compile_v4_load(
     code.add(code.dword[
         code.r11 + static_cast<int>(offsetof(V4NativeState, pc))],
         (prefix_count + tail_count + 1u) * 4u);
-    code.add(code.r9d, prefix_count + tail_count + 2u);
+    code.add(code.r9d, prefix_count + tail_count + Cpu::kLoadCycles);
     code.add(code.ebx, code.r9d);
     code.sub(code.r12d, prefix_count + tail_count + 1u);
   }
@@ -7874,14 +7860,14 @@ V4NativeFn compile_v4_store(
       code.mov(code.dword[
           code.r11 + static_cast<int>(offsetof(V4NativeState, pc))],
           jump_target);
-      code.add(code.ebx, tail_count + 3u);
+      code.add(code.ebx, tail_count + 2u);
       code.mov(code.r14, reinterpret_cast<size_t>(links.taken));
     } else if (branch.op == V4ControlOp::Jr ||
                branch.op == V4ControlOp::Jalr) {
       code.mov(code.dword[
           code.r11 + static_cast<int>(offsetof(V4NativeState, pc))],
           code.r8d);
-      code.add(code.ebx, tail_count + 3u);
+      code.add(code.ebx, tail_count + 2u);
     } else {
       Label not_taken, selected;
       code.test(code.edx, code.edx);
@@ -7889,7 +7875,7 @@ V4NativeFn compile_v4_store(
       code.mov(code.dword[
           code.r11 + static_cast<int>(offsetof(V4NativeState, pc))],
           branch_target);
-      code.add(code.ebx, tail_count + 3u);
+      code.add(code.ebx, tail_count + 2u);
       code.mov(code.r14, reinterpret_cast<size_t>(links.taken));
       code.jmp(selected);
 
@@ -8417,7 +8403,7 @@ bool install_v5_stubs(V4CodeArena &arena, V5Stubs &stubs) {
       code.mov(state(offsetof(V4NativeState, pending_load_value)), code.r8d);
       code.L(no_pending);
     }
-    code.add(code.ebx, 2u);
+    code.add(code.ebx, Cpu::kLoadCycles);
     emit_stub_exit_after();
   }
   for (u32 op = 0; op < 5u; ++op) {
@@ -8904,7 +8890,7 @@ V4NativeFn compile_v5_block(V4CodeArena &arena, const V5BlockPlan &plan,
         emit_v4_pgxp_word(code, reinterpret_cast<size_t>(&v4_pgxp_lw),
                           load.rt, 0u);
       }
-      code.add(code.ebx, 4u);
+      code.add(code.ebx, Cpu::kRamReadWait);
     };
     const auto emit_scratch = [&](bool known) {
       if (known) {
@@ -8981,7 +8967,7 @@ V4NativeFn compile_v5_block(V4CodeArena &arena, const V5BlockPlan &plan,
       emit_v5_unaligned_load_merge(code, load);
     }
     v5_finish_load(load, retire);
-    code.add(code.ebx, 2u);
+    code.add(code.ebx, Cpu::kLoadCycles);
 
     cold.push_back([&, unaligned, hot, pad, pad_hot, loaded,
                     device, load, i, retire, is_half, yield]() {
@@ -9000,6 +8986,7 @@ V4NativeFn compile_v5_block(V4CodeArena &arena, const V5BlockPlan &plan,
         } else {
           code.mov(code.r8d, code.eax);
         }
+        code.add(code.ebx, Cpu::kIoReadWait);
         jmp_label(loaded);
         bind(hot_declined);
         code.mov(code.edx, state(offsetof(V4NativeState, store_phys)));
@@ -9875,13 +9862,9 @@ V4NativeFn compile_v5_block(V4CodeArena &arena, const V5BlockPlan &plan,
     if (const u8 link = v4_control_write_reg(control); link != 0u) {
       constants.valid[link] = false;
     }
-    // The branch retires here (taken: 2 cycles, else 1), so its delay slot
+    // The branch retires here (one cycle, taken or not), so its delay slot
     // issues at its exact cycle for HI/LO stalls and timer reads.
-    if (conditional) {
-      code.lea(code.ebx, code.ptr[code.rbx + code.rbp + 1]);
-    } else {
-      code.add(code.ebx, 2u);
-    }
+    code.inc(code.ebx);
 
     // The delay slot starts only while still inside the slice, exactly like
     // Cpu::step(); otherwise, or when it needs a device/exception path, the
@@ -12406,20 +12389,20 @@ struct CpuRecompilerBackend::Impl {
       block->max_cycles =
           (likely_control || split_control || guarded_control ||
            guarded_store_control || guarded_load_control)
-              ? 2u
+              ? 1u
               : ((simple_overflow_alu || simple_cond_move || simple_trap || simple_hilo || simple_muldiv ||
                   simple_cop0 || simple_cop2 || simple_exception || simple_cop_unusable ||
                    simple_native_unknown)
                      ? 40u
                      : ((simple_control || guarded_store_control)
-                            ? (guarded_store_control ? 5u : count + 3u)
+                            ? (guarded_store_control ? 4u : count + 2u)
                             : (simple_load
                                    ? count + load_tail_count +
-                                         (load_has_control ? 9u : 6u)
+                                         (load_has_control ? 7u : 5u)
                                    : (simple_store
                                           ? count + store_tail_count +
                                                 store_issue_max_cycles +
-                                                (store_has_control ? 3u : 0u)
+                                                (store_has_control ? 2u : 0u)
                                           : count))));
       block->has_control =
           likely_control || split_control || simple_control || guarded_control ||

@@ -1134,8 +1134,49 @@ bool Cpu::is_mapped_main_ram_addr(u32 addr) const {
   return (addr & 0x1FFFFFFFu) < mapped_size;
 }
 
-u32 Cpu::cpu_data_read_penalty(u32 addr) const {
-  return is_mapped_main_ram_addr(addr) ? 4u : 0u;
+u32 Cpu::device_read_wait(u32 phys, u32 bytes) {
+  // Totals from the console log minus the load's own cycle, for the bus
+  // settings the BIOS leaves behind. 8-bit devices repeat the access for every
+  // byte, the 16-bit SPU for every halfword.
+  const auto by_size = [bytes](u32 byte, u32 half, u32 word) {
+    return bytes == 1u ? byte : bytes == 2u ? half : word;
+  };
+  phys = psx::mask_address(phys);
+  if (phys < 0x1F000000u) {
+    return 0u;
+  }
+  if (phys < 0x1F800000u) { // expansion 1
+    return by_size(6u, 12u, 24u);
+  }
+  if (phys < 0x1F801000u) { // scratchpad
+    return 0u;
+  }
+  if (phys < 0x1F802000u) {
+    if (phys >= 0x1F801C00u) {
+      // SPU. The log's 32-bit figure comes from an unaligned address, so it
+      // may be an LWL/LWR pair; the bus settings work out to the same total.
+      return by_size(17u, 17u, 38u);
+    }
+    if (phys >= 0x1F801800u && phys < 0x1F801804u) { // CD-ROM
+      return by_size(7u, 13u, 25u);
+    }
+    return kIoReadWait;
+  }
+  if (phys < 0x1F804000u) { // expansion 2
+    return by_size(10u, 25u, 55u);
+  }
+  if (phys >= 0x1FA00000u && phys < 0x1FC00000u) { // expansion 3
+    return by_size(5u, 5u, 9u);
+  }
+  if (phys >= 0x1FC00000u && phys < 0x1FC80000u) { // BIOS ROM
+    return by_size(6u, 12u, 24u);
+  }
+  return 0u; // cache control and unmapped space
+}
+
+u32 Cpu::cpu_data_read_penalty(u32 addr, u32 bytes) const {
+  return is_mapped_main_ram_addr(addr) ? kRamReadWait
+                                       : device_read_wait(addr, bytes);
 }
 
 u32 Cpu::cpu_data_write_penalty(u32 addr) const {
@@ -1326,7 +1367,7 @@ u32 Cpu::load32(u32 addr) {
     exception(Exception::AddrLoadErr);
     return 0;
   }
-  add_cycle_penalty(cpu_data_read_penalty(addr));
+  add_cycle_penalty(cpu_data_read_penalty(addr, 4u));
   u32 value = sys_->read32(addr);
   if (g_log_fmv_diagnostics && current_pc_ == 0x00000DE8u &&
       (addr & 0x1FFFFFFFu) == 0x00000018u && value == 0x00000001u) {
@@ -1373,12 +1414,12 @@ u16 Cpu::load16(u32 addr) {
     exception(Exception::AddrLoadErr);
     return 0;
   }
-  add_cycle_penalty(cpu_data_read_penalty(addr));
+  add_cycle_penalty(cpu_data_read_penalty(addr, 2u));
   return sys_->read16(addr);
 }
 
 u8 Cpu::load8(u32 addr) {
-  add_cycle_penalty(cpu_data_read_penalty(addr));
+  add_cycle_penalty(cpu_data_read_penalty(addr, 1u));
   return sys_->read8(addr);
 }
 
@@ -3111,9 +3152,6 @@ u32 Cpu::instruction_cycles(u32 instruction) const {
   switch (op(instruction)) {
   case 0x00:
     switch (funct(instruction)) {
-    case 0x08: // JR
-    case 0x09: // JALR
-      return 2;
     case 0x18: // MULT
     case 0x19: // MULTU
     case 0x1A: // DIV
@@ -3122,14 +3160,9 @@ u32 Cpu::instruction_cycles(u32 instruction) const {
     default:
       return 1;
     }
-  case 0x01: // BcondZ
-  case 0x02: // J
-  case 0x03: // JAL
-  case 0x04: // BEQ
-  case 0x05: // BNE
-  case 0x06: // BLEZ
-  case 0x07: // BGTZ
-    return pending_branch_taken_ ? 2 : 1;
+  // Branches take one cycle whether taken or not: the delay slot hides the
+  // fetch of the target. A console runs a 250-round, 4-instruction delay loop
+  // in 1000 cycles (ps1-tests "timers").
   case 0x10: // COP0
   case 0x11: // COP1
   case 0x13: // COP3
@@ -3143,12 +3176,13 @@ u32 Cpu::instruction_cycles(u32 instruction) const {
   case 0x24: // LBU
   case 0x25: // LHU
   case 0x26: // LWR
+  case 0x30: // LWC0
+    return kLoadCycles; // plus cpu_data_read_penalty()
   case 0x28: // SB
   case 0x29: // SH
   case 0x2A: // SWL
   case 0x2B: // SW
   case 0x2E: // SWR
-  case 0x30: // LWC0
   case 0x31: // LWC1
   case 0x32: // LWC2
   case 0x33: // LWC3

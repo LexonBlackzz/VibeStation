@@ -725,6 +725,108 @@ void test_dma_otc_control_bits() {
   report("dma_otc_ignores_sync_mode", ok);
 }
 
+// ── CPU and bus timing ─────────────────────────────────────────────────
+
+// Runs `program` at 0x80010000 and returns the cycles its first
+// `instructions` instructions take, on the CPU backend selected by the caller.
+u64 time_program(const std::vector<u32> &program, u32 instructions,
+                 u32 counter, u32 pointer) {
+  constexpr u32 kEntry = 0x80010000u;
+  auto sys = make_system();
+  for (size_t i = 0; i < program.size(); ++i) {
+    sys->write32(kEntry + static_cast<u32>(i) * 4u, program[i]);
+  }
+  CpuDebugState state = sys->cpu().debug_state();
+  state.pc = kEntry;
+  state.next_pc = kEntry + 4u;
+  state.current_pc = kEntry;
+  state.gpr[2] = counter;
+  state.gpr[3] = pointer;
+  sys->cpu().debug_set_state(state);
+  const u64 start = sys->cpu().cycle_count();
+  u32 done = 0;
+  for (int slice = 0; done < instructions && slice < 100000; ++slice) {
+    done += sys->cpu().run_slice(1000000u, instructions - done).instructions;
+  }
+  return done == instructions ? sys->cpu().cycle_count() - start : 0;
+}
+
+struct ReadTiming {
+  const char *name;
+  u32 address;
+  int console[3]; // 8, 16 and 32-bit reads, in hundredths of a CPU cycle
+};
+
+// ps1-tests' cpu/access-time log.
+constexpr ReadTiming kReadTimings[] = {
+    {"ram", 0x80000000u, {521, 503, 514}},
+    {"bios", 0xBFC00000u, {706, 1294, 2494}},
+    {"scratchpad", 0x1F800000u, {105, 101, 94}},
+    {"expansion1", 0x1F000000u, {694, 1307, 2507}},
+    {"expansion2", 0x1F802000u, {1099, 2599, 5598}},
+    {"expansion3", 0x1FA00000u, {607, 601, 995}},
+    {"dma_control", 0x1F8010F0u, {308, 308, 301}},
+    {"joy_stat", 0x1F801044u, {301, 301, 302}},
+    {"sio_stat", 0x1F801054u, {302, 302, 292}},
+    {"ram_size", 0x1F801060u, {304, 304, 318}},
+    {"i_stat", 0x1F801070u, {308, 308, 301}},
+    {"timer0", 0x1F801100u, {301, 301, 302}},
+    {"cdrom", 0x1F801800u, {800, 1400, 2593}},
+    {"gpustat", 0x1F801814u, {293, 292, 308}},
+    {"mdec", 0x1F801824u, {308, 308, 301}},
+    {"spu", 0x1F801DAAu, {1799, 1799, 3894}},
+    {"cache_control", 0xFFFE0130u, {95, 109, 109}},
+};
+
+void test_cpu_timing_console_log() {
+  const CpuExecutionMode old_mode = g_cpu_execution_mode;
+  for (const bool recompiler : {false, true}) {
+    g_cpu_execution_mode = recompiler ? CpuExecutionMode::Recompiler
+                                      : CpuExecutionMode::Interpreter;
+    const char *backend = recompiler ? "recompiler" : "interpreter";
+
+    // nop; addiu v0,v0,-1; bnez v0,loop; nop. The console's "timers" log has
+    // 1011 cycles for 250 rounds and 5011 for 1250, with about 11 of overhead.
+    const std::vector<u32> loop = {0u, 0x2442FFFFu, 0x1440FFFDu, 0u};
+    const u64 short_loop = time_program(loop, 1000u, 0x7FFFu, 0u);
+    const u64 long_loop = time_program(loop, 5000u, 0x7FFFu, 0u);
+    report(recompiler ? "cpu_loop_timing_recompiler"
+                      : "cpu_loop_timing_interpreter",
+           short_loop >= 1000u && short_loop <= 1011u &&
+               long_loop - short_loop == 4000u,
+           format("1000-cycle delay=%llu 5000-cycle delay=%llu",
+                  static_cast<unsigned long long>(short_loop),
+                  static_cast<unsigned long long>(long_loop)));
+
+    // Same loop with a read in it; the difference is the cost of the read.
+    constexpr u32 kRounds = 100u;
+    constexpr u32 kLoads[3] = {0x90640000u, 0x94640000u, 0x8C640000u};
+    std::string wrong;
+    int bad = 0;
+    for (const ReadTiming &timing : kReadTimings) {
+      for (int width = 0; width < 3; ++width) {
+        const std::vector<u32> read = {0u, 0x2442FFFFu, kLoads[width],
+                                       0x1440FFFCu, 0u};
+        const u32 address = timing.address & ~((1u << width) - 1u);
+        const u64 with = time_program(read, kRounds * 5u, 0x7FFFu, address);
+        const u64 without = time_program(loop, kRounds * 4u, 0x7FFFu, 0u);
+        const int got = static_cast<int>(with) - static_cast<int>(without);
+        if (!close_to(got, timing.console[width], 25)) {
+          ++bad;
+          wrong += format("%s/%d:%d.%02d(console %d.%02d) ", timing.name,
+                          8 << width, got / 100, std::abs(got % 100),
+                          timing.console[width] / 100,
+                          timing.console[width] % 100);
+        }
+      }
+    }
+    report(recompiler ? "cpu_read_timing_recompiler"
+                      : "cpu_read_timing_interpreter",
+           bad == 0, format("%s: %d of 51 off ", backend, bad) + wrong);
+  }
+  g_cpu_execution_mode = old_mode;
+}
+
 } // namespace
 
 int run_hw_accuracy_tests() {
@@ -735,6 +837,7 @@ int run_hw_accuracy_tests() {
   test_spu_repeat_address();
   test_spu_capture_buffers();
   test_pad_ports();
+  test_cpu_timing_console_log();
   test_gpu_interpolation_console_capture();
   test_gpu_sprite_flip_console_capture();
   test_gpu_lines_console_capture();
