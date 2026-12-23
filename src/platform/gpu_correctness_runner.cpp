@@ -137,9 +137,31 @@ u32 uv_word(u8 u, u8 v, u16 high) {
          (static_cast<u32>(high) << 16);
 }
 
+// The console's interpolation: from the leftmost vertex, half a unit up, with
+// 12 fraction bits and gradients truncated toward zero. --hw-accuracy-test
+// checks the same rule against captures from a real console.
+int interpolate(const RefVertex &a, const RefVertex &b, const RefVertex &c,
+                u8 RefVertex::*value, int x, int y) {
+  const RefVertex *start = &a;
+  if (b.x <= a.x) {
+    start = c.x <= b.x ? &c : &b;
+  } else if (c.x < a.x) {
+    start = &c;
+  }
+  // Cramer's rule for value(x, y) = value(a) + gx * (x - a.x) + gy * (y - a.y).
+  const long long abx = b.x - a.x, aby = b.y - a.y, abv = b.*value - a.*value;
+  const long long acx = c.x - a.x, acy = c.y - a.y, acv = c.*value - a.*value;
+  const long long area = abx * acy - acx * aby;
+  const long long gx = (abv * acy - acv * aby) * 4096 / area;
+  const long long gy = (abx * acv - acx * abv) * 4096 / area;
+  return static_cast<int>(((start->*value) * 4096LL + 2048 +
+                           gx * (x - start->x) + gy * (y - start->y)) >> 12);
+}
+
 template <typename PixelFn>
 void reference_triangle(std::vector<u16> &vram, RefVertex v0, RefVertex v1,
                         RefVertex v2, PixelFn &&pixel_fn) {
+  const RefVertex a = v0, b = v1, c = v2; // command order, before any swap
   s32 area = edge(v0, v1, v2.x, v2.y);
   if (area == 0) {
     return;
@@ -181,7 +203,7 @@ void reference_triangle(std::vector<u16> &vram, RefVertex v0, RefVertex v1,
 
       const size_t index =
           static_cast<size_t>(y) * psx::VRAM_WIDTH + static_cast<size_t>(x);
-      vram[index] = pixel_fn(vram, v0, v1, v2, w0, w1, w2, area, x, y);
+      vram[index] = pixel_fn(vram, a, b, c, w0, w1, w2, area, x, y);
     }
   }
 }
@@ -376,10 +398,11 @@ bool test_gouraud_triangle() {
   reference_triangle(
       expected, v0, v1, v2,
       [](const std::vector<u16> &, const RefVertex &a, const RefVertex &b,
-         const RefVertex &c, s32 w0, s32 w1, s32 w2, s32 area, int, int) {
-        const int r = (w0 * a.r + w1 * b.r + w2 * c.r) / area;
-        const int g = (w0 * a.g + w1 * b.g + w2 * c.g) / area;
-        const int bl = (w0 * a.b + w1 * b.b + w2 * c.b) / area;
+         const RefVertex &c, s32, s32, s32, s32,
+            int x, int y) {
+        const int r = interpolate(a, b, c, &RefVertex::r, x, y);
+        const int g = interpolate(a, b, c, &RefVertex::g, x, y);
+        const int bl = interpolate(a, b, c, &RefVertex::b, x, y);
         return pack_rgb15(r, g, bl);
       });
 
@@ -431,10 +454,11 @@ bool test_gouraud_span_edge_cases() {
     reference_triangle(
         expected, v0, v1, v2,
         [](const std::vector<u16> &, const RefVertex &a, const RefVertex &b,
-           const RefVertex &cv, s32 w0, s32 w1, s32 w2, s32 area, int, int) {
-          const int r = (w0 * a.r + w1 * b.r + w2 * cv.r) / area;
-          const int g = (w0 * a.g + w1 * b.g + w2 * cv.g) / area;
-          const int bl = (w0 * a.b + w1 * b.b + w2 * cv.b) / area;
+           const RefVertex &cv, s32, s32, s32, s32,
+            int x, int y) {
+          const int r = interpolate(a, b, cv, &RefVertex::r, x, y);
+          const int g = interpolate(a, b, cv, &RefVertex::g, x, y);
+          const int bl = interpolate(a, b, cv, &RefVertex::b, x, y);
           return pack_rgb15(r, g, bl);
         });
 
@@ -487,9 +511,10 @@ bool test_raw_textured_triangle() {
   reference_triangle(
       expected, v0, v1, v2,
       [=](const std::vector<u16> &vram, const RefVertex &a, const RefVertex &b,
-         const RefVertex &c, s32 w0, s32 w1, s32 w2, s32 area, int, int) {
-        const u8 u = static_cast<u8>((w0 * a.u + w1 * b.u + w2 * c.u) / area);
-        const u8 v = static_cast<u8>((w0 * a.v + w1 * b.v + w2 * c.v) / area);
+         const RefVertex &c, s32, s32, s32, s32,
+            int x, int y) {
+        const u8 u = static_cast<u8>(interpolate(a, b, c, &RefVertex::u, x, y));
+        const u8 v = static_cast<u8>(interpolate(a, b, c, &RefVertex::v, x, y));
         const size_t source =
             static_cast<size_t>(tex_base_y + v) * psx::VRAM_WIDTH +
             static_cast<size_t>(tex_base_x + u);
@@ -539,11 +564,12 @@ bool test_textured_span_edge_cases() {
         expected, v0, v1, v2,
         [=](const std::vector<u16> &vram, const RefVertex &a,
             const RefVertex &bb, const RefVertex &cv,
-            s32 w0, s32 w1, s32 w2, s32 area, int, int) {
+            s32, s32, s32, s32,
+            int x, int y) {
           const u8 u =
-              static_cast<u8>((w0 * a.u + w1 * bb.u + w2 * cv.u) / area);
+              static_cast<u8>(interpolate(a, bb, cv, &RefVertex::u, x, y));
           const u8 v =
-              static_cast<u8>((w0 * a.v + w1 * bb.v + w2 * cv.v) / area);
+              static_cast<u8>(interpolate(a, bb, cv, &RefVertex::v, x, y));
           const size_t source =
               static_cast<size_t>(tex_base_y + v) * psx::VRAM_WIDTH +
               static_cast<size_t>(tex_base_x + u);
@@ -580,12 +606,13 @@ bool test_gouraud_textured_triangle() {
   reference_triangle(
       expected, v0, v1, v2,
       [=](const std::vector<u16> &vram, const RefVertex &a, const RefVertex &b,
-         const RefVertex &c, s32 w0, s32 w1, s32 w2, s32 area, int, int) {
-        const u8 u = static_cast<u8>((w0 * a.u + w1 * b.u + w2 * c.u) / area);
-        const u8 v = static_cast<u8>((w0 * a.v + w1 * b.v + w2 * c.v) / area);
-        const int mr = (w0 * a.r + w1 * b.r + w2 * c.r) / area;
-        const int mg = (w0 * a.g + w1 * b.g + w2 * c.g) / area;
-        const int mb = (w0 * a.b + w1 * b.b + w2 * c.b) / area;
+         const RefVertex &c, s32, s32, s32, s32,
+            int x, int y) {
+        const u8 u = static_cast<u8>(interpolate(a, b, c, &RefVertex::u, x, y));
+        const u8 v = static_cast<u8>(interpolate(a, b, c, &RefVertex::v, x, y));
+        const int mr = interpolate(a, b, c, &RefVertex::r, x, y);
+        const int mg = interpolate(a, b, c, &RefVertex::g, x, y);
+        const int mb = interpolate(a, b, c, &RefVertex::b, x, y);
         const size_t source =
             static_cast<size_t>(tex_base_y + v) * psx::VRAM_WIDTH +
             static_cast<size_t>(tex_base_x + u);
@@ -662,11 +689,12 @@ bool test_4bit_clut_triangle() {
   reference_triangle(
       expected, v0, v1, v2,
       [=](const std::vector<u16> &vram, const RefVertex &a, const RefVertex &b,
-          const RefVertex &cv, s32 w0, s32 w1, s32 w2, s32 area, int, int) {
+          const RefVertex &cv, s32, s32, s32, s32,
+            int x, int y) {
         const u8 u =
-            static_cast<u8>((w0 * a.u + w1 * b.u + w2 * cv.u) / area);
+            static_cast<u8>(interpolate(a, b, cv, &RefVertex::u, x, y));
         const u8 v =
-            static_cast<u8>((w0 * a.v + w1 * b.v + w2 * cv.v) / area);
+            static_cast<u8>(interpolate(a, b, cv, &RefVertex::v, x, y));
         return reference_read_texel(vram, texpage, clut, 0, 0, 0, 0, u, v);
       });
 
@@ -715,11 +743,12 @@ bool test_8bit_clut_triangle() {
   reference_triangle(
       expected, v0, v1, v2,
       [=](const std::vector<u16> &vram, const RefVertex &a, const RefVertex &b,
-          const RefVertex &cv, s32 w0, s32 w1, s32 w2, s32 area, int, int) {
+          const RefVertex &cv, s32, s32, s32, s32,
+            int x, int y) {
         const u8 u =
-            static_cast<u8>((w0 * a.u + w1 * b.u + w2 * cv.u) / area);
+            static_cast<u8>(interpolate(a, b, cv, &RefVertex::u, x, y));
         const u8 v =
-            static_cast<u8>((w0 * a.v + w1 * b.v + w2 * cv.v) / area);
+            static_cast<u8>(interpolate(a, b, cv, &RefVertex::v, x, y));
         return reference_read_texel(vram, texpage, clut, 0, 0, 0, 0, u, v);
       });
 
@@ -758,11 +787,12 @@ bool test_texture_window_triangle() {
   reference_triangle(
       expected, v0, v1, v2,
       [=](const std::vector<u16> &vram, const RefVertex &a, const RefVertex &b,
-          const RefVertex &cv, s32 w0, s32 w1, s32 w2, s32 area, int, int) {
+          const RefVertex &cv, s32, s32, s32, s32,
+            int x, int y) {
         const u8 u =
-            static_cast<u8>((w0 * a.u + w1 * b.u + w2 * cv.u) / area);
+            static_cast<u8>(interpolate(a, b, cv, &RefVertex::u, x, y));
         const u8 v =
-            static_cast<u8>((w0 * a.v + w1 * b.v + w2 * cv.v) / area);
+            static_cast<u8>(interpolate(a, b, cv, &RefVertex::v, x, y));
         return reference_read_texel(vram, texpage, clut, mask_x, mask_y,
                                     off_x, off_y, u, v);
       });
@@ -904,7 +934,7 @@ bool test_pgxp_perspective_sampling() {
     const double l0 = 1.0 - l1 - l2;
     const double q = l0 / kNearW + l1 / kFarW + l2 / kNearW;
     const int expected_u =
-        static_cast<int>(std::floor((l1 * 128.0 / kFarW) / q + 1.0e-6));
+        static_cast<int>(std::floor((l1 * 128.0 / kFarW) / q + 0.5));
     const int affine_u = static_cast<int>(l1 * 128.0);
     const u16 pixel =
         gpu->vram()[static_cast<size_t>(y) * psx::VRAM_WIDTH + x];

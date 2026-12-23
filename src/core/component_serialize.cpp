@@ -879,7 +879,8 @@ void Gpu::save_state(std::vector<u8>& buf) const {
   write_val(dma_direction_);
   write_val(static_cast<u8>(dither_enabled_));
   write_val(static_cast<u8>(draw_to_display_));
-  write_val(static_cast<u8>(texture_disable_));
+  write_val(static_cast<u8>((texture_disable_ ? 1u : 0u) |
+                            (texture_disable_allowed_ ? 2u : 0u)));
   write_val(static_cast<u8>(semi_transparency_mode_));
   write_val(semi_transparency_);
   write_val(static_cast<u8>(tex_rect_x_flip_));
@@ -933,7 +934,12 @@ void Gpu::restore_state(const u8*& pos, size_t& remaining) {
   read_val(dma_direction_);
   { u8 v; read_val(v); dither_enabled_ = v != 0; }
   { u8 v; read_val(v); draw_to_display_ = v != 0; }
-  { u8 v; read_val(v); texture_disable_ = v != 0; }
+  {
+    u8 v;
+    read_val(v);
+    texture_disable_ = (v & 1u) != 0;
+    texture_disable_allowed_ = (v & 2u) != 0;
+  }
   { u8 v; read_val(v); semi_transparency_mode_ = v != 0; }
   read_val(semi_transparency_);
   { u8 v; read_val(v); tex_rect_x_flip_ = v != 0; }

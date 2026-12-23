@@ -333,6 +333,66 @@ namespace {
             static_cast<u8>((static_cast<u32>(a.b) + b.b + c.b) / 3u));
     }
 
+    // One colour channel or texture coordinate across a triangle, stepped the
+    // way the console does it: 12 fraction bits, gradients truncated toward
+    // zero, starting half a unit up at the leftmost vertex. This reproduces
+    // real VRAM captures bit for bit (--hw-accuracy-test).
+    struct Interpolant {
+        u32 origin = 0; // at pixel (0, 0), modulo 2^32
+        u32 step_x = 0;
+        u32 step_y = 0;
+
+        u32 at(s32 x, s32 y) const {
+            return origin + step_x * static_cast<u32>(x) +
+                step_y * static_cast<u32>(y);
+        }
+        static u8 to_u8(u32 fixed) { return static_cast<u8>(fixed >> 12); }
+    };
+
+    class TriangleInterpolator {
+    public:
+        // Wants the vertices in command order, because that order decides which
+        // of two equally left vertices is the starting point. The triangle
+        // must have a non-zero area.
+        TriangleInterpolator(const Vertex& a, const Vertex& b, const Vertex& c)
+            : x01_(b.x - a.x), y01_(b.y - a.y),
+              x12_(c.x - b.x), y12_(c.y - b.y),
+              area_(x01_ * y12_ - x12_ * y01_) {
+            if (b.x <= a.x) {
+                start_ = c.x <= b.x ? 2 : 1;
+            }
+            else {
+                start_ = c.x < a.x ? 2 : 0;
+            }
+            const Vertex& start = start_ == 0 ? a : start_ == 1 ? b : c;
+            start_x_ = static_cast<u32>(static_cast<s32>(start.x));
+            start_y_ = static_cast<u32>(static_cast<s32>(start.y));
+        }
+
+        // 8-bit values and 1023x511 triangles keep the scaled numerators
+        // inside 32 bits.
+        Interpolant across(s32 a, s32 b, s32 c) const {
+            const s32 d01 = b - a;
+            const s32 d12 = c - b;
+            Interpolant out;
+            out.step_x = static_cast<u32>(
+                (d01 * y12_ - d12 * y01_) * 4096 / area_);
+            out.step_y = static_cast<u32>(
+                (x01_ * d12 - x12_ * d01) * 4096 / area_);
+            const s32 start = start_ == 0 ? a : start_ == 1 ? b : c;
+            out.origin = (static_cast<u32>(start) << 12) + 2048u -
+                out.step_x * start_x_ - out.step_y * start_y_;
+            return out;
+        }
+
+    private:
+        s32 x01_, y01_, x12_, y12_;
+        s32 area_;
+        int start_ = 0;
+        u32 start_x_ = 0;
+        u32 start_y_ = 0;
+    };
+
     u16 modulate_texel_15bit(u16 texel, u8 mr, u8 mg, u8 mb) {
         const int tr = texel & 0x1F;
         const int tg = (texel >> 5) & 0x1F;
@@ -666,6 +726,7 @@ void Gpu::reset() {
     dither_enabled_ = false;
     draw_to_display_ = false;
     texture_disable_ = false;
+    texture_disable_allowed_ = false;
     semi_transparency_mode_ = false;
     semi_transparency_ = 0;
     tex_rect_x_flip_ = false;
@@ -1439,14 +1500,19 @@ void Gpu::gp0_mono_quad() {
     draw_flat_triangle(v[1], v[2], v[3], c);
 }
 
+void Gpu::set_polygon_texpage(u16 value) {
+    texpage_ = value;
+    semi_transparency_ = static_cast<u8>((value >> 5) & 0x3u);
+    texture_disable_ = texture_disable_allowed_ && ((value >> 11) & 1u) != 0;
+}
+
 void Gpu::gp0_textured_tri() {
     if (gpu_command_diagnostics_enabled()) {
         ++command_debug_.gp0_textured_tri_count;
     }
     Color c(gp0_buffer_[0]);
     clut_ = static_cast<u16>(gp0_buffer_[2] >> 16);
-    texpage_ = static_cast<u16>(gp0_buffer_[4] >> 16);
-    semi_transparency_ = static_cast<u8>((texpage_ >> 5) & 0x3u);
+    set_polygon_texpage(static_cast<u16>(gp0_buffer_[4] >> 16));
     Vertex v[3];
     v[0] = decode_buffer_vertex(1);
     v[0].u = gp0_buffer_[2] & 0xFF;
@@ -1472,8 +1538,7 @@ void Gpu::gp0_textured_quad() {
     }
     Color c(gp0_buffer_[0]);
     clut_ = static_cast<u16>(gp0_buffer_[2] >> 16);
-    texpage_ = static_cast<u16>(gp0_buffer_[4] >> 16);
-    semi_transparency_ = static_cast<u8>((texpage_ >> 5) & 0x3u);
+    set_polygon_texpage(static_cast<u16>(gp0_buffer_[4] >> 16));
     Vertex v[4];
     for (int i = 0; i < 4; i++) {
         int base = 1 + i * 2;
@@ -1515,8 +1580,7 @@ void Gpu::gp0_shaded_quad() {
 void Gpu::gp0_shaded_textured_tri() {
     Vertex v[3];
     clut_ = static_cast<u16>(gp0_buffer_[2] >> 16);
-    texpage_ = static_cast<u16>(gp0_buffer_[5] >> 16);
-    semi_transparency_ = static_cast<u8>((texpage_ >> 5) & 0x3u);
+    set_polygon_texpage(static_cast<u16>(gp0_buffer_[5] >> 16));
     for (int i = 0; i < 3; i++) {
         int base = i * 3;
         v[i] = decode_buffer_vertex(base + 1);
@@ -1533,8 +1597,7 @@ void Gpu::gp0_shaded_textured_tri() {
 void Gpu::gp0_shaded_textured_quad() {
     Vertex v[4];
     clut_ = static_cast<u16>(gp0_buffer_[2] >> 16);
-    texpage_ = static_cast<u16>(gp0_buffer_[5] >> 16);
-    semi_transparency_ = static_cast<u8>((texpage_ >> 5) & 0x3u);
+    set_polygon_texpage(static_cast<u16>(gp0_buffer_[5] >> 16));
     for (int i = 0; i < 4; i++) {
         int base = i * 3;
         v[i] = decode_buffer_vertex(base + 1);
@@ -1625,82 +1688,67 @@ Vertex Gpu::decode_buffer_vertex(size_t index) const {
 }
 
 void Gpu::draw_line_segment(Vertex a, Vertex b, Color c, bool semi_transparent) {
-    // PS1 hardware rejects lines exceeding 1023x511 span, same as triangles.
-    const int dx_span = std::abs(static_cast<int>(b.x) - static_cast<int>(a.x));
-    const int dy_span = std::abs(static_cast<int>(b.y) - static_cast<int>(a.y));
-    if (dx_span > 1023 || dy_span > 511) {
-        return;
-    }
-    hw_record_line(a, c, b, c);
-    s16 x0 = a.x;
-    s16 y0 = a.y;
-    const s16 x1 = b.x;
-    const s16 y1 = b.y;
-    const u16 color15 = c.to_15bit();
-    int dx = abs(x1 - x0);
-    int dy = abs(y1 - y0);
-    const int sx = (x0 < x1) ? 1 : -1;
-    const int sy = (y0 < y1) ? 1 : -1;
-    int err = dx - dy;
-    while (true) {
-        set_pixel(x0, y0, color15, semi_transparent);
-        if (x0 == x1 && y0 == y1) {
-            break;
-        }
-        const int e2 = err * 2;
-        if (e2 > -dy) {
-            err -= dy;
-            x0 = static_cast<s16>(x0 + sx);
-        }
-        if (e2 < dx) {
-            err += dx;
-            y0 = static_cast<s16>(y0 + sy);
-        }
-    }
+    draw_gouraud_line_segment(a, c, b, c, semi_transparent);
 }
 
 void Gpu::draw_gouraud_line_segment(Vertex a, Color ca, Vertex b, Color cb,
     bool semi_transparent) {
-    const int dx_span = std::abs(static_cast<int>(b.x) - static_cast<int>(a.x));
-    const int dy_span = std::abs(static_cast<int>(b.y) - static_cast<int>(a.y));
-    if (dx_span > 1023 || dy_span > 511) {
+    // PS1 hardware rejects lines exceeding 1023x511 span, same as triangles.
+    if (std::abs(b.x - a.x) > 1023 || std::abs(b.y - a.y) > 511) {
         return;
     }
     hw_record_line(a, ca, b, cb);
-    s16 x0 = a.x;
-    s16 y0 = a.y;
-    const s16 x1 = b.x;
-    const s16 y1 = b.y;
-    int dx = abs(x1 - x0);
-    int dy = abs(y1 - y0);
-    const int sx = (x0 < x1) ? 1 : -1;
-    const int sy = (y0 < y1) ? 1 : -1;
-    int err = dx - dy;
-    const int total = std::max(1, dx + dy);
-    int step = 0;
-    while (true) {
-        const float t = static_cast<float>(step) / static_cast<float>(total);
-        const u8 r = static_cast<u8>(static_cast<float>(ca.r) +
-            (static_cast<float>(cb.r) - static_cast<float>(ca.r)) * t + 0.5f);
-        const u8 g = static_cast<u8>(static_cast<float>(ca.g) +
-            (static_cast<float>(cb.g) - static_cast<float>(ca.g)) * t + 0.5f);
-        const u8 b_c = static_cast<u8>(static_cast<float>(ca.b) +
-            (static_cast<float>(cb.b) - static_cast<float>(ca.b)) * t + 0.5f);
-        const Color c(r, g, b_c);
-        set_pixel(x0, y0, c.to_15bit(), semi_transparent);
-        if (x0 == x1 && y0 == y1) {
-            break;
+
+    // Lines run left to right, one pixel per step along the longer axis. On
+    // the other axis a half rounds away from the start if that is Y and toward
+    // it if that is X. Colours step like a polygon's, and flat lines are
+    // dithered too. All of it matches a console capture (--hw-accuracy-test).
+    if (a.x > b.x) {
+        std::swap(a, b);
+        std::swap(ca, cb);
+    }
+    const int dx = b.x - a.x;
+    const int dy = std::abs(b.y - a.y);
+    const int step_y = b.y < a.y ? -1 : 1;
+    const int steps = std::max(dx, dy);
+    const bool along_x = dx >= dy;
+    const int minor = along_x ? dy : dx;
+    int error = along_x ? steps : steps - 1; // in 1 / (2 * steps) pixels
+
+    const auto start = [](u8 value) { return value * 4096 + 2048; };
+    const auto slope = [steps](u8 from, u8 to) {
+        return steps == 0 ? 0 : (to - from) * 4096 / steps;
+    };
+    int r = start(ca.r), g = start(ca.g), b_c = start(ca.b);
+    const int step_r = slope(ca.r, cb.r);
+    const int step_g = slope(ca.g, cb.g);
+    const int step_b = slope(ca.b, cb.b);
+    int x = a.x;
+    int y = a.y;
+    for (int i = 0; i <= steps; ++i) {
+        const s16 px = static_cast<s16>(x);
+        const s16 py = static_cast<s16>(y);
+        set_pixel(px, py,
+            pack_rgb15_dithered(static_cast<u8>(r >> 12),
+                static_cast<u8>(g >> 12), static_cast<u8>(b_c >> 12),
+                0, px, py, dither_enabled_),
+            semi_transparent);
+        error += 2 * minor;
+        const bool carry = error >= 2 * steps;
+        if (carry) {
+            error -= 2 * steps;
         }
-        ++step;
-        const int e2 = err * 2;
-        if (e2 > -dy) {
-            err -= dy;
-            x0 = static_cast<s16>(x0 + sx);
+        if (along_x) {
+            ++x;
+            y += carry ? step_y : 0;
         }
-        if (e2 < dx) {
-            err += dx;
-            y0 = static_cast<s16>(y0 + sy);
+        else {
+            y += step_y;
+            x += carry ? 1 : 0;
         }
+        r += step_r;
+        g += step_g;
+        b_c += step_b;
     }
 }
 
@@ -1823,10 +1871,11 @@ void Gpu::gp0_textured_rect() {
     u64 profile_semi = 0;
     for (u16 dy = 0; dy < h; ++dy) {
         for (u16 dx = 0; dx < w; ++dx) {
-            const u16 src_dx = tex_rect_x_flip_ ? static_cast<u16>(w - 1 - dx) : dx;
-            const u16 src_dy = tex_rect_y_flip_ ? static_cast<u16>(h - 1 - dy) : dy;
-            const u8 src_u = static_cast<u8>(u + src_dx);
-            const u8 src_v = static_cast<u8>(v + src_dy);
+            // Flipped sprites count down from their texture coordinate, X from
+            // an odd one; the rectangle itself is not mirrored.
+            const u8 src_u = static_cast<u8>(
+                tex_rect_x_flip_ ? (u | 1) - dx : u + dx);
+            const u8 src_v = static_cast<u8>(tex_rect_y_flip_ ? v - dy : v + dy);
             u16 texel = read_texel(texture, src_u, src_v);
             if (texel == 0) {
                 if (profile_raster) {
@@ -1837,14 +1886,8 @@ void Gpu::gp0_textured_rect() {
 
             u16 out15 = texel;
             if (!raw_texture) {
-                if (dither_enabled_) {
-                    out15 = modulate_texel_dithered_15bit(
-                        texel, c.r, c.g, c.b, static_cast<s16>(x + dx),
-                        static_cast<s16>(y + dy));
-                }
-                else {
-                    out15 = modulate_texel_15bit(texel, c.r, c.g, c.b);
-                }
+                // The GPU never dithers rectangles.
+                out15 = modulate_texel_15bit(texel, c.r, c.g, c.b);
             }
             const bool texel_semi = semi_transparency_mode_ && ((texel & 0x8000u) != 0);
             if (profile_raster && texel_semi) {
@@ -1894,7 +1937,7 @@ void Gpu::gp0_draw_mode() {
     dither_enabled_ = ((val >> 9) & 0x1u) != 0;
     draw_to_display_ = ((val >> 10) & 0x1u) != 0;
     semi_transparency_ = static_cast<u8>((val >> 5) & 0x3);
-    texture_disable_ = (val >> 11) & 1;
+    texture_disable_ = texture_disable_allowed_ && ((val >> 11) & 1u) != 0;
     tex_rect_x_flip_ = ((val >> 12) & 0x1u) != 0;
     tex_rect_y_flip_ = ((val >> 13) & 0x1u) != 0;
 }
@@ -2002,33 +2045,42 @@ void Gpu::gp0_vram_copy() {
         }
     }
 
-    // Copy through a temp line buffer to handle overlaps safely.
-    const size_t copy_pixels = static_cast<size_t>(w) * static_cast<size_t>(h);
-    vram_copy_buffer_.resize(copy_pixels);
-    for (u16 y = 0; y < h; ++y) {
-        for (u16 x = 0; x < w; ++x) {
-            u16 sx = static_cast<u16>((src_x + x) & (psx::VRAM_WIDTH - 1));
-            u16 sy = static_cast<u16>((src_y + y) & (psx::VRAM_HEIGHT - 1));
-            vram_copy_buffer_[static_cast<size_t>(y) * w + x] =
-                vram_[sy * psx::VRAM_WIDTH + sx];
+    // The GPU works row by row through a short pixel buffer, so a copy that
+    // moves an area down over itself repeats the rows it has already written,
+    // as a console capture shows (--hw-accuracy-test). The capture proves a
+    // buffer of at least 16 pixels; 128 is what other emulators settled on.
+    std::array<u16, 128> chunk;
+    for (u32 y = 0; y < h; ++y) {
+        const size_t src_row =
+            ((src_y + y) & (psx::VRAM_HEIGHT - 1)) * psx::VRAM_WIDTH;
+        const size_t dst_row =
+            ((dst_y + y) & (psx::VRAM_HEIGHT - 1)) * psx::VRAM_WIDTH;
+        for (u32 x = 0; x < w; x += static_cast<u32>(chunk.size())) {
+            const u32 count =
+                std::min<u32>(w - x, static_cast<u32>(chunk.size()));
+            for (u32 i = 0; i < count; ++i) {
+                chunk[i] =
+                    vram_[src_row + ((src_x + x + i) & (psx::VRAM_WIDTH - 1))];
+            }
+            for (u32 i = 0; i < count; ++i) {
+                u16& dst =
+                    vram_[dst_row + ((dst_x + x + i) & (psx::VRAM_WIDTH - 1))];
+                if (check_mask_before_draw_ && (dst & 0x8000u)) {
+                    continue;
+                }
+                dst = force_set_mask_bit_ ? static_cast<u16>(chunk[i] | 0x8000u)
+                                          : chunk[i];
+            }
         }
     }
-    for (u16 y = 0; y < h; ++y) {
-        for (u16 x = 0; x < w; ++x) {
-            u16 dx = static_cast<u16>((dst_x + x) & (psx::VRAM_WIDTH - 1));
-            u16 dy = static_cast<u16>((dst_y + y) & (psx::VRAM_HEIGHT - 1));
-            const size_t dst_index = static_cast<size_t>(dy) * psx::VRAM_WIDTH + dx;
-            if (check_mask_before_draw_ && (vram_[dst_index] & 0x8000u)) {
-                continue;
-            }
-            u16 pixel = vram_copy_buffer_[static_cast<size_t>(y) * w + x];
-            if (force_set_mask_bit_) {
-                pixel |= 0x8000u;
-            }
-            vram_[dst_index] = pixel;
-        }
-    }
-    if (check_mask_before_draw_ || force_set_mask_bit_) {
+    // The upscaler copies through a full buffer, so give it the finished
+    // pixels where source and destination overlap.
+    const u32 shift_x = (dst_x - src_x) & (psx::VRAM_WIDTH - 1);
+    const u32 shift_y = (dst_y - src_y) & (psx::VRAM_HEIGHT - 1);
+    const bool overlaps =
+        (shift_x < w || psx::VRAM_WIDTH - shift_x < w) &&
+        (shift_y < h || psx::VRAM_HEIGHT - shift_y < h);
+    if (check_mask_before_draw_ || force_set_mask_bit_ || overlaps) {
         hw_record_vram_write(dst_x, dst_y, w, h);
     } else {
         hw_record_vram_copy(src_x, src_y, dst_x, dst_y, w, h);
@@ -2077,6 +2129,10 @@ void Gpu::gp1(u32 command) {
     case 0x08:
         gp1_display_mode(command);
         break;
+    case 0x09:
+        // Lets GP0(E1h) and textured polygons set the texture-disable bit.
+        texture_disable_allowed_ = (command & 1u) != 0;
+        break;
     case 0x10:
     case 0x11:
     case 0x12:
@@ -2096,7 +2152,7 @@ void Gpu::gp1(u32 command) {
         gp1_get_info(command);
         break;
     default:
-        if ((op >= 0x09 && op <= 0x0F) || op >= 0x20) {
+        if ((op >= 0x0A && op <= 0x0F) || op >= 0x20) {
             // Legal NOP commands on PS1 hardware.
         }
         else {
@@ -2270,7 +2326,8 @@ u32 Gpu::read_stat() const {
         gp0_fifo_.empty() && gp0_buffer_.empty() && !polyline_active_;
     const bool vram_read_ready =
         (gp0_mode_ == Gp0Mode::VramRead) && (vram_tx_pos_ < vram_tx_total_);
-    const bool dma_block_ready = (gp0_mode_ != Gp0Mode::VramRead);
+    const bool dma_block_ready =
+        (gp0_mode_ != Gp0Mode::VramRead) || gp0_fifo_.empty();
     u32 dma_req = 0;
     switch (dma_direction_ & 0x3u) {
     case 0:
@@ -2859,114 +2916,27 @@ void Gpu::draw_shaded_triangle(Vertex v0, Vertex v1, Vertex v2) {
     if (exceeds_primitive_limits(v0, v1, v2)) {
         return;
     }
-    s32 area = edge(v0, v1, v2.x, v2.y);
+    if (g_gpu_fast_mode && g_gpu_extreme_fast_mode) {
+        draw_flat_triangle(v0, v1, v2, average_color(v0.color, v1.color, v2.color));
+        return;
+    }
+    const s32 area = edge(v0, v1, v2.x, v2.y);
     if (area == 0) {
         return;
     }
+    const TriangleInterpolator interpolate(v0, v1, v2);
+    const Interpolant red =
+        interpolate.across(v0.color.r, v1.color.r, v2.color.r);
+    const Interpolant green =
+        interpolate.across(v0.color.g, v1.color.g, v2.color.g);
+    const Interpolant blue =
+        interpolate.across(v0.color.b, v1.color.b, v2.color.b);
     if (area < 0) {
         std::swap(v1, v2);
-        area = -area;
     }
     const bool edge0_top_left = is_top_left_edge(v1, v2);
     const bool edge1_top_left = is_top_left_edge(v2, v0);
     const bool edge2_top_left = is_top_left_edge(v0, v1);
-    if (!g_gpu_fast_mode) {
-        s16 min_x = std::min({ v0.x, v1.x, v2.x });
-        s16 max_x = std::max({ v0.x, v1.x, v2.x });
-        s16 min_y = std::min({ v0.y, v1.y, v2.y });
-        s16 max_y = std::max({ v0.y, v1.y, v2.y });
-        min_x = std::max(min_x, draw_x_min_);
-        max_x = std::min(max_x, draw_x_max_);
-        min_y = std::max(min_y, draw_y_min_);
-        max_y = std::min(max_y, draw_y_max_);
-        if (max_x - min_x > 1023 || max_y - min_y > 511) {
-            return;
-        }
-
-        const bool opaque_path = !semi_transparency_mode_;
-        const s32 step_w0_x = -(v2.y - v1.y);
-        const s32 step_w0_y = (v2.x - v1.x);
-        const s32 step_w1_x = -(v0.y - v2.y);
-        const s32 step_w1_y = (v0.x - v2.x);
-        const s32 step_w2_x = -(v1.y - v0.y);
-        const s32 step_w2_y = (v1.x - v0.x);
-
-        s32 w0_row = edge(v1, v2, min_x, min_y);
-        s32 w1_row = edge(v2, v0, min_x, min_y);
-        s32 w2_row = edge(v0, v1, min_x, min_y);
-        const s32 step_r_x = step_w0_x * static_cast<s32>(v0.color.r) +
-            step_w1_x * static_cast<s32>(v1.color.r) +
-            step_w2_x * static_cast<s32>(v2.color.r);
-        const s32 step_r_y = step_w0_y * static_cast<s32>(v0.color.r) +
-            step_w1_y * static_cast<s32>(v1.color.r) +
-            step_w2_y * static_cast<s32>(v2.color.r);
-        const s32 step_g_x = step_w0_x * static_cast<s32>(v0.color.g) +
-            step_w1_x * static_cast<s32>(v1.color.g) +
-            step_w2_x * static_cast<s32>(v2.color.g);
-        const s32 step_g_y = step_w0_y * static_cast<s32>(v0.color.g) +
-            step_w1_y * static_cast<s32>(v1.color.g) +
-            step_w2_y * static_cast<s32>(v2.color.g);
-        const s32 step_b_x = step_w0_x * static_cast<s32>(v0.color.b) +
-            step_w1_x * static_cast<s32>(v1.color.b) +
-            step_w2_x * static_cast<s32>(v2.color.b);
-        const s32 step_b_y = step_w0_y * static_cast<s32>(v0.color.b) +
-            step_w1_y * static_cast<s32>(v1.color.b) +
-            step_w2_y * static_cast<s32>(v2.color.b);
-        s32 r_row = w0_row * static_cast<s32>(v0.color.r) +
-            w1_row * static_cast<s32>(v1.color.r) +
-            w2_row * static_cast<s32>(v2.color.r);
-        s32 g_row = w0_row * static_cast<s32>(v0.color.g) +
-            w1_row * static_cast<s32>(v1.color.g) +
-            w2_row * static_cast<s32>(v2.color.g);
-        s32 b_row = w0_row * static_cast<s32>(v0.color.b) +
-            w1_row * static_cast<s32>(v1.color.b) +
-            w2_row * static_cast<s32>(v2.color.b);
-
-        for (s16 y = min_y; y <= max_y; ++y) {
-            s16 span_min_x = 0;
-            s16 span_max_x = -1;
-            if (triangle_scanline_span(
-                    min_x, max_x, w0_row, w1_row, w2_row,
-                    step_w0_x, step_w1_x, step_w2_x,
-                    edge0_top_left, edge1_top_left, edge2_top_left,
-                    span_min_x, span_max_x)) {
-                const s32 span_dx =
-                    static_cast<s32>(span_min_x) - static_cast<s32>(min_x);
-                s32 r_num = r_row + step_r_x * span_dx;
-                s32 g_num = g_row + step_g_x * span_dx;
-                s32 b_num = b_row + step_b_x * span_dx;
-                for (s16 x = span_min_x; x <= span_max_x; ++x) {
-                    const u8 r = static_cast<u8>(clamp_u8_i(r_num / area));
-                    const u8 g = static_cast<u8>(clamp_u8_i(g_num / area));
-                    const u8 b = static_cast<u8>(clamp_u8_i(b_num / area));
-                    const u16 out15 =
-                        pack_rgb15_dithered(r, g, b, 0, x, y, dither_enabled_);
-                    if (opaque_path) {
-                        write_pixel_opaque_clipped(x, y, out15);
-                    }
-                    else {
-                        set_pixel_clipped(x, y, out15, true);
-                    }
-                    r_num += step_r_x;
-                    g_num += step_g_x;
-                    b_num += step_b_x;
-                }
-            }
-            w0_row += step_w0_y;
-            w1_row += step_w1_y;
-            w2_row += step_w2_y;
-            r_row += step_r_y;
-            g_row += step_g_y;
-            b_row += step_b_y;
-        }
-        return;
-    }
-    if (g_gpu_extreme_fast_mode) {
-        draw_flat_triangle(v0, v1, v2, average_color(v0.color, v1.color, v2.color));
-        return;
-    }
-
-    const bool opaque_fast_path = !semi_transparency_mode_;
     s16 min_x = std::min({ v0.x, v1.x, v2.x });
     s16 max_x = std::max({ v0.x, v1.x, v2.x });
     s16 min_y = std::min({ v0.y, v1.y, v2.y });
@@ -2975,9 +2945,11 @@ void Gpu::draw_shaded_triangle(Vertex v0, Vertex v1, Vertex v2) {
     max_x = std::min(max_x, draw_x_max_);
     min_y = std::max(min_y, draw_y_min_);
     max_y = std::min(max_y, draw_y_max_);
-    if (max_x - min_x > 1023 || max_y - min_y > 511)
+    if (max_x - min_x > 1023 || max_y - min_y > 511) {
         return;
+    }
 
+    const bool opaque_path = !semi_transparency_mode_;
     const s32 step_w0_x = -(v2.y - v1.y);
     const s32 step_w0_y = (v2.x - v1.x);
     const s32 step_w1_x = -(v0.y - v2.y);
@@ -2989,21 +2961,6 @@ void Gpu::draw_shaded_triangle(Vertex v0, Vertex v1, Vertex v2) {
     s32 w1_row = edge(v2, v0, min_x, min_y);
     s32 w2_row = edge(v0, v1, min_x, min_y);
 
-    // Fast mode: exact coverage spans, but colors stepped in float instead of
-    // three integer divides per pixel.
-    const float inv_area = 1.0f / static_cast<float>(area);
-    const auto color_num = [&](s32 a, s32 b, s32 c, u8 Color::*channel) {
-        return a * static_cast<s32>(v0.color.*channel) +
-            b * static_cast<s32>(v1.color.*channel) +
-            c * static_cast<s32>(v2.color.*channel);
-    };
-    const float dr_dx =
-        static_cast<float>(color_num(step_w0_x, step_w1_x, step_w2_x, &Color::r)) * inv_area;
-    const float dg_dx =
-        static_cast<float>(color_num(step_w0_x, step_w1_x, step_w2_x, &Color::g)) * inv_area;
-    const float db_dx =
-        static_cast<float>(color_num(step_w0_x, step_w1_x, step_w2_x, &Color::b)) * inv_area;
-
     for (s16 y = min_y; y <= max_y; ++y) {
         s16 span_min_x = 0;
         s16 span_max_x = -1;
@@ -3012,28 +2969,22 @@ void Gpu::draw_shaded_triangle(Vertex v0, Vertex v1, Vertex v2) {
                 step_w0_x, step_w1_x, step_w2_x,
                 edge0_top_left, edge1_top_left, edge2_top_left,
                 span_min_x, span_max_x)) {
-            const s32 span_dx =
-                static_cast<s32>(span_min_x) - static_cast<s32>(min_x);
-            const s32 w0 = w0_row + step_w0_x * span_dx;
-            const s32 w1 = w1_row + step_w1_x * span_dx;
-            const s32 w2 = w2_row + step_w2_x * span_dx;
-            float r_value = static_cast<float>(color_num(w0, w1, w2, &Color::r)) * inv_area;
-            float g_value = static_cast<float>(color_num(w0, w1, w2, &Color::g)) * inv_area;
-            float b_value = static_cast<float>(color_num(w0, w1, w2, &Color::b)) * inv_area;
+            u32 r = red.at(span_min_x, y);
+            u32 g = green.at(span_min_x, y);
+            u32 b = blue.at(span_min_x, y);
             for (s16 x = span_min_x; x <= span_max_x; ++x) {
-                const u8 r = static_cast<u8>(clamp_u8_i(static_cast<int>(r_value)));
-                const u8 g = static_cast<u8>(clamp_u8_i(static_cast<int>(g_value)));
-                const u8 b = static_cast<u8>(clamp_u8_i(static_cast<int>(b_value)));
-                const u16 out15 = pack_rgb15_dithered(r, g, b, 0, x, y, dither_enabled_);
-                if (opaque_fast_path) {
+                const u16 out15 = pack_rgb15_dithered(
+                    Interpolant::to_u8(r), Interpolant::to_u8(g),
+                    Interpolant::to_u8(b), 0, x, y, dither_enabled_);
+                if (opaque_path) {
                     write_pixel_opaque_clipped(x, y, out15);
                 }
                 else {
                     set_pixel_clipped(x, y, out15, true);
                 }
-                r_value += dr_dx;
-                g_value += dg_dx;
-                b_value += db_dx;
+                r += red.step_x;
+                g += green.step_x;
+                b += blue.step_x;
             }
         }
         w0_row += step_w0_y;
@@ -3050,143 +3001,19 @@ void Gpu::draw_textured_triangle(Vertex v0, Vertex v1, Vertex v2, Color /*c*/) {
         draw_textured_triangle_pgxp(v0, v1, v2, false)) {
         return;
     }
-    s32 area = edge(v0, v1, v2.x, v2.y);
+    const s32 area = edge(v0, v1, v2.x, v2.y);
     if (area == 0) {
         return;
     }
+    const TriangleInterpolator interpolate(v0, v1, v2);
+    const Interpolant tex_u = interpolate.across(v0.u, v1.u, v2.u);
+    const Interpolant tex_v = interpolate.across(v0.v, v1.v, v2.v);
     if (area < 0) {
         std::swap(v1, v2);
-        area = -area;
     }
     const bool edge0_top_left = is_top_left_edge(v1, v2);
     const bool edge1_top_left = is_top_left_edge(v2, v0);
     const bool edge2_top_left = is_top_left_edge(v0, v1);
-    const TextureSampleState texture = prepare_texture_sample_state();
-    const bool profile_raster = g_profile_detailed_timing && sys_ != nullptr;
-    u64 profile_candidates = 0;
-    u64 profile_covered = 0;
-    u64 profile_transparent = 0;
-    u64 profile_semi = 0;
-    if (!g_gpu_fast_mode) {
-        s16 min_x = std::min({ v0.x, v1.x, v2.x });
-        s16 max_x = std::max({ v0.x, v1.x, v2.x });
-        s16 min_y = std::min({ v0.y, v1.y, v2.y });
-        s16 max_y = std::max({ v0.y, v1.y, v2.y });
-        min_x = std::max(min_x, draw_x_min_);
-        max_x = std::min(max_x, draw_x_max_);
-        min_y = std::max(min_y, draw_y_min_);
-        max_y = std::min(max_y, draw_y_max_);
-        if (max_x - min_x > 1023 || max_y - min_y > 511) {
-            return;
-        }
-        if (profile_raster && min_x <= max_x && min_y <= max_y) {
-            profile_candidates +=
-                static_cast<u64>(static_cast<int>(max_x) - min_x + 1) *
-                static_cast<u64>(static_cast<int>(max_y) - min_y + 1);
-        }
-
-        const bool raw_texture = (gp0_command_ & 0x1u) != 0;
-        const u8 mr = v0.color.r;
-        const u8 mg = v0.color.g;
-        const u8 mb = v0.color.b;
-        const s32 step_w0_x = -(v2.y - v1.y);
-        const s32 step_w0_y = (v2.x - v1.x);
-        const s32 step_w1_x = -(v0.y - v2.y);
-        const s32 step_w1_y = (v0.x - v2.x);
-        const s32 step_w2_x = -(v1.y - v0.y);
-        const s32 step_w2_y = (v1.x - v0.x);
-
-        s32 w0_row = edge(v1, v2, min_x, min_y);
-        s32 w1_row = edge(v2, v0, min_x, min_y);
-        s32 w2_row = edge(v0, v1, min_x, min_y);
-        const s32 step_u_x = step_w0_x * static_cast<s32>(v0.u) +
-            step_w1_x * static_cast<s32>(v1.u) +
-            step_w2_x * static_cast<s32>(v2.u);
-        const s32 step_u_y = step_w0_y * static_cast<s32>(v0.u) +
-            step_w1_y * static_cast<s32>(v1.u) +
-            step_w2_y * static_cast<s32>(v2.u);
-        const s32 step_v_x = step_w0_x * static_cast<s32>(v0.v) +
-            step_w1_x * static_cast<s32>(v1.v) +
-            step_w2_x * static_cast<s32>(v2.v);
-        const s32 step_v_y = step_w0_y * static_cast<s32>(v0.v) +
-            step_w1_y * static_cast<s32>(v1.v) +
-            step_w2_y * static_cast<s32>(v2.v);
-        s32 u_row = w0_row * static_cast<s32>(v0.u) +
-            w1_row * static_cast<s32>(v1.u) +
-            w2_row * static_cast<s32>(v2.u);
-        s32 v_row = w0_row * static_cast<s32>(v0.v) +
-            w1_row * static_cast<s32>(v1.v) +
-            w2_row * static_cast<s32>(v2.v);
-
-        for (s16 y = min_y; y <= max_y; ++y) {
-            s16 span_min_x = 0;
-            s16 span_max_x = -1;
-            if (triangle_scanline_span(
-                    min_x, max_x, w0_row, w1_row, w2_row,
-                    step_w0_x, step_w1_x, step_w2_x,
-                    edge0_top_left, edge1_top_left, edge2_top_left,
-                    span_min_x, span_max_x)) {
-                const s32 span_dx =
-                    static_cast<s32>(span_min_x) - static_cast<s32>(min_x);
-                const u64 span_pixels = static_cast<u64>(
-                    static_cast<int>(span_max_x) -
-                    static_cast<int>(span_min_x) + 1);
-                if (profile_raster) {
-                    profile_covered += span_pixels;
-                }
-
-                s32 u_num = u_row + step_u_x * span_dx;
-                s32 v_num = v_row + step_v_x * span_dx;
-                for (s16 x = span_min_x; x <= span_max_x; ++x) {
-                    const u8 u = static_cast<u8>(u_num / area);
-                    const u8 v_coord = static_cast<u8>(v_num / area);
-                    const u16 texel = read_texel(texture, u, v_coord);
-                    if (profile_raster && texel == 0) {
-                        ++profile_transparent;
-                    }
-                    if (texel != 0) {
-                        u16 out15 = texel;
-                        if (!raw_texture) {
-                            if (dither_enabled_) {
-                                out15 =
-                                    modulate_texel_dithered_15bit(
-                                        texel, mr, mg, mb, x, y);
-                            }
-                            else {
-                                out15 =
-                                    modulate_texel_15bit(texel, mr, mg, mb);
-                            }
-                        }
-                        const bool texel_semi =
-                            semi_transparency_mode_ &&
-                            ((texel & 0x8000u) != 0);
-                        if (profile_raster && texel_semi) {
-                            ++profile_semi;
-                        }
-                        if (texel_semi) {
-                            set_pixel_clipped(x, y, out15, true);
-                        }
-                        else {
-                            write_pixel_opaque_clipped(x, y, out15);
-                        }
-                    }
-                    u_num += step_u_x;
-                    v_num += step_v_x;
-                }
-            }
-            w0_row += step_w0_y;
-            w1_row += step_w1_y;
-            w2_row += step_w2_y;
-            u_row += step_u_y;
-            v_row += step_v_y;
-        }
-        if (profile_raster) {
-            sys_->add_gpu_raster_work(
-                profile_candidates, profile_covered, profile_covered,
-                texture.depth, profile_transparent, profile_semi);
-        }
-        return;
-    }
     s16 min_x = std::min({ v0.x, v1.x, v2.x });
     s16 max_x = std::max({ v0.x, v1.x, v2.x });
     s16 min_y = std::min({ v0.y, v1.y, v2.y });
@@ -3195,8 +3022,16 @@ void Gpu::draw_textured_triangle(Vertex v0, Vertex v1, Vertex v2, Color /*c*/) {
     max_x = std::min(max_x, draw_x_max_);
     min_y = std::max(min_y, draw_y_min_);
     max_y = std::min(max_y, draw_y_max_);
-    if (max_x - min_x > 1023 || max_y - min_y > 511)
+    if (max_x - min_x > 1023 || max_y - min_y > 511) {
         return;
+    }
+
+    const TextureSampleState texture = prepare_texture_sample_state();
+    const bool profile_raster = g_profile_detailed_timing && sys_ != nullptr;
+    u64 profile_candidates = 0;
+    u64 profile_covered = 0;
+    u64 profile_transparent = 0;
+    u64 profile_semi = 0;
     if (profile_raster && min_x <= max_x && min_y <= max_y) {
         profile_candidates +=
             static_cast<u64>(static_cast<int>(max_x) - min_x + 1) *
@@ -3204,12 +3039,13 @@ void Gpu::draw_textured_triangle(Vertex v0, Vertex v1, Vertex v2, Color /*c*/) {
     }
 
     const bool raw_texture = (gp0_command_ & 0x1u) != 0;
+    // Extreme fast mode drops dithering and blending.
+    const bool extreme = g_gpu_fast_mode && g_gpu_extreme_fast_mode;
+    const bool dither = dither_enabled_ && !extreme;
+    const bool semi_enabled = semi_transparency_mode_ && !extreme;
     const u8 mr = v0.color.r;
     const u8 mg = v0.color.g;
     const u8 mb = v0.color.b;
-    const bool opaque_fast_path = g_gpu_extreme_fast_mode || !semi_transparency_mode_;
-    const float inv_area = 1.0f / static_cast<float>(area);
-
     const s32 step_w0_x = -(v2.y - v1.y);
     const s32 step_w0_y = (v2.x - v1.x);
     const s32 step_w1_x = -(v0.y - v2.y);
@@ -3220,27 +3056,7 @@ void Gpu::draw_textured_triangle(Vertex v0, Vertex v1, Vertex v2, Color /*c*/) {
     s32 w0_row = edge(v1, v2, min_x, min_y);
     s32 w1_row = edge(v2, v0, min_x, min_y);
     s32 w2_row = edge(v0, v1, min_x, min_y);
-    const s32 step_u_x_num =
-        step_w0_x * static_cast<s32>(v0.u) + step_w1_x * static_cast<s32>(v1.u) +
-        step_w2_x * static_cast<s32>(v2.u);
-    const s32 step_u_y_num =
-        step_w0_y * static_cast<s32>(v0.u) + step_w1_y * static_cast<s32>(v1.u) +
-        step_w2_y * static_cast<s32>(v2.u);
-    const s32 step_v_x_num =
-        step_w0_x * static_cast<s32>(v0.v) + step_w1_x * static_cast<s32>(v1.v) +
-        step_w2_x * static_cast<s32>(v2.v);
-    const s32 step_v_y_num =
-        step_w0_y * static_cast<s32>(v0.v) + step_w1_y * static_cast<s32>(v1.v) +
-        step_w2_y * static_cast<s32>(v2.v);
-    s32 u_row_num = w0_row * static_cast<s32>(v0.u) +
-        w1_row * static_cast<s32>(v1.u) +
-        w2_row * static_cast<s32>(v2.u);
-    s32 v_row_num = w0_row * static_cast<s32>(v0.v) +
-        w1_row * static_cast<s32>(v1.v) +
-        w2_row * static_cast<s32>(v2.v);
 
-    const float du_dx = static_cast<float>(step_u_x_num) * inv_area;
-    const float dv_dx = static_cast<float>(step_v_x_num) * inv_area;
     for (s16 y = min_y; y <= max_y; ++y) {
         s16 span_min_x = 0;
         s16 span_max_x = -1;
@@ -3249,56 +3065,43 @@ void Gpu::draw_textured_triangle(Vertex v0, Vertex v1, Vertex v2, Color /*c*/) {
                 step_w0_x, step_w1_x, step_w2_x,
                 edge0_top_left, edge1_top_left, edge2_top_left,
                 span_min_x, span_max_x)) {
-            const s32 span_dx =
-                static_cast<s32>(span_min_x) - static_cast<s32>(min_x);
             if (profile_raster) {
                 profile_covered += static_cast<u64>(
                     static_cast<int>(span_max_x) -
                     static_cast<int>(span_min_x) + 1);
             }
-            float u_value =
-                static_cast<float>(u_row_num + step_u_x_num * span_dx) * inv_area;
-            float v_value =
-                static_cast<float>(v_row_num + step_v_x_num * span_dx) * inv_area;
+            u32 u = tex_u.at(span_min_x, y);
+            u32 v = tex_v.at(span_min_x, y);
             for (s16 x = span_min_x; x <= span_max_x; ++x) {
-                const u8 u =
-                    static_cast<u8>(static_cast<s32>(u_value) & 0xFF);
-                const u8 v_coord =
-                    static_cast<u8>(static_cast<s32>(v_value) & 0xFF);
-                const u16 texel = read_texel(texture, u, v_coord);
-                if (profile_raster && texel == 0) {
-                    ++profile_transparent;
-                }
+                const u16 texel = read_texel(
+                    texture, Interpolant::to_u8(u), Interpolant::to_u8(v));
                 if (texel != 0) {
                     u16 out15 = texel;
                     if (!raw_texture) {
-                        if (!g_gpu_extreme_fast_mode && dither_enabled_) {
-                            out15 = modulate_texel_dithered_15bit(texel, mr, mg, mb, x, y);
-                        }
-                        else {
-                            out15 = modulate_texel_15bit(texel, mr, mg, mb);
-                        }
+                        out15 = dither
+                            ? modulate_texel_dithered_15bit(texel, mr, mg, mb, x, y)
+                            : modulate_texel_15bit(texel, mr, mg, mb);
                     }
-                    if (opaque_fast_path) {
-                        write_pixel_opaque_clipped(x, y, out15);
-                    }
-                    else {
-                        const bool texel_semi = (texel & 0x8000u) != 0;
-                        if (profile_raster && texel_semi) {
+                    if (semi_enabled && (texel & 0x8000u) != 0) {
+                        if (profile_raster) {
                             ++profile_semi;
                         }
-                        set_pixel_clipped(x, y, out15, texel_semi);
+                        set_pixel_clipped(x, y, out15, true);
+                    }
+                    else {
+                        write_pixel_opaque_clipped(x, y, out15);
                     }
                 }
-                u_value += du_dx;
-                v_value += dv_dx;
+                else if (profile_raster) {
+                    ++profile_transparent;
+                }
+                u += tex_u.step_x;
+                v += tex_v.step_x;
             }
         }
         w0_row += step_w0_y;
         w1_row += step_w1_y;
         w2_row += step_w2_y;
-        u_row_num += step_u_y_num;
-        v_row_num += step_v_y_num;
     }
     if (profile_raster) {
         sys_->add_gpu_raster_work(
@@ -3316,184 +3119,7 @@ void Gpu::draw_shaded_textured_triangle(Vertex v0, Vertex v1, Vertex v2) {
         draw_textured_triangle_pgxp(v0, v1, v2, true)) {
         return;
     }
-    s32 area = edge(v0, v1, v2.x, v2.y);
-    if (area == 0) {
-        return;
-    }
-    if (area < 0) {
-        std::swap(v1, v2);
-        area = -area;
-    }
-    const bool edge0_top_left = is_top_left_edge(v1, v2);
-    const bool edge1_top_left = is_top_left_edge(v2, v0);
-    const bool edge2_top_left = is_top_left_edge(v0, v1);
-    const TextureSampleState texture = prepare_texture_sample_state();
-    const bool profile_raster = g_profile_detailed_timing && sys_ != nullptr;
-    u64 profile_candidates = 0;
-    u64 profile_covered = 0;
-    u64 profile_transparent = 0;
-    u64 profile_semi = 0;
-    if (!g_gpu_fast_mode) {
-        s16 min_x = std::min({ v0.x, v1.x, v2.x });
-        s16 max_x = std::max({ v0.x, v1.x, v2.x });
-        s16 min_y = std::min({ v0.y, v1.y, v2.y });
-        s16 max_y = std::max({ v0.y, v1.y, v2.y });
-        min_x = std::max(min_x, draw_x_min_);
-        max_x = std::min(max_x, draw_x_max_);
-        min_y = std::max(min_y, draw_y_min_);
-        max_y = std::min(max_y, draw_y_max_);
-        if (max_x - min_x > 1023 || max_y - min_y > 511) {
-            return;
-        }
-        if (profile_raster && min_x <= max_x && min_y <= max_y) {
-            profile_candidates +=
-                static_cast<u64>(static_cast<int>(max_x) - min_x + 1) *
-                static_cast<u64>(static_cast<int>(max_y) - min_y + 1);
-        }
-
-        const bool raw_texture = (gp0_command_ & 0x1u) != 0;
-        const s32 step_w0_x = -(v2.y - v1.y);
-        const s32 step_w0_y = (v2.x - v1.x);
-        const s32 step_w1_x = -(v0.y - v2.y);
-        const s32 step_w1_y = (v0.x - v2.x);
-        const s32 step_w2_x = -(v1.y - v0.y);
-        const s32 step_w2_y = (v1.x - v0.x);
-
-        s32 w0_row = edge(v1, v2, min_x, min_y);
-        s32 w1_row = edge(v2, v0, min_x, min_y);
-        s32 w2_row = edge(v0, v1, min_x, min_y);
-        const s32 step_u_x = step_w0_x * static_cast<s32>(v0.u) +
-            step_w1_x * static_cast<s32>(v1.u) +
-            step_w2_x * static_cast<s32>(v2.u);
-        const s32 step_u_y = step_w0_y * static_cast<s32>(v0.u) +
-            step_w1_y * static_cast<s32>(v1.u) +
-            step_w2_y * static_cast<s32>(v2.u);
-        const s32 step_v_x = step_w0_x * static_cast<s32>(v0.v) +
-            step_w1_x * static_cast<s32>(v1.v) +
-            step_w2_x * static_cast<s32>(v2.v);
-        const s32 step_v_y = step_w0_y * static_cast<s32>(v0.v) +
-            step_w1_y * static_cast<s32>(v1.v) +
-            step_w2_y * static_cast<s32>(v2.v);
-        const s32 step_r_x = step_w0_x * static_cast<s32>(v0.color.r) +
-            step_w1_x * static_cast<s32>(v1.color.r) +
-            step_w2_x * static_cast<s32>(v2.color.r);
-        const s32 step_r_y = step_w0_y * static_cast<s32>(v0.color.r) +
-            step_w1_y * static_cast<s32>(v1.color.r) +
-            step_w2_y * static_cast<s32>(v2.color.r);
-        const s32 step_g_x = step_w0_x * static_cast<s32>(v0.color.g) +
-            step_w1_x * static_cast<s32>(v1.color.g) +
-            step_w2_x * static_cast<s32>(v2.color.g);
-        const s32 step_g_y = step_w0_y * static_cast<s32>(v0.color.g) +
-            step_w1_y * static_cast<s32>(v1.color.g) +
-            step_w2_y * static_cast<s32>(v2.color.g);
-        const s32 step_b_x = step_w0_x * static_cast<s32>(v0.color.b) +
-            step_w1_x * static_cast<s32>(v1.color.b) +
-            step_w2_x * static_cast<s32>(v2.color.b);
-        const s32 step_b_y = step_w0_y * static_cast<s32>(v0.color.b) +
-            step_w1_y * static_cast<s32>(v1.color.b) +
-            step_w2_y * static_cast<s32>(v2.color.b);
-
-        s32 u_row = w0_row * static_cast<s32>(v0.u) +
-            w1_row * static_cast<s32>(v1.u) +
-            w2_row * static_cast<s32>(v2.u);
-        s32 v_row = w0_row * static_cast<s32>(v0.v) +
-            w1_row * static_cast<s32>(v1.v) +
-            w2_row * static_cast<s32>(v2.v);
-        s32 r_row = w0_row * static_cast<s32>(v0.color.r) +
-            w1_row * static_cast<s32>(v1.color.r) +
-            w2_row * static_cast<s32>(v2.color.r);
-        s32 g_row = w0_row * static_cast<s32>(v0.color.g) +
-            w1_row * static_cast<s32>(v1.color.g) +
-            w2_row * static_cast<s32>(v2.color.g);
-        s32 b_row = w0_row * static_cast<s32>(v0.color.b) +
-            w1_row * static_cast<s32>(v1.color.b) +
-            w2_row * static_cast<s32>(v2.color.b);
-
-        for (s16 y = min_y; y <= max_y; ++y) {
-            s16 span_min_x = 0;
-            s16 span_max_x = -1;
-            if (triangle_scanline_span(
-                    min_x, max_x, w0_row, w1_row, w2_row,
-                    step_w0_x, step_w1_x, step_w2_x,
-                    edge0_top_left, edge1_top_left, edge2_top_left,
-                    span_min_x, span_max_x)) {
-                const s32 span_dx =
-                    static_cast<s32>(span_min_x) - static_cast<s32>(min_x);
-                const u64 span_pixels = static_cast<u64>(
-                    static_cast<int>(span_max_x) -
-                    static_cast<int>(span_min_x) + 1);
-                if (profile_raster) {
-                    profile_covered += span_pixels;
-                }
-
-                s32 u_num = u_row + step_u_x * span_dx;
-                s32 v_num = v_row + step_v_x * span_dx;
-                s32 r_num = r_row + step_r_x * span_dx;
-                s32 g_num = g_row + step_g_x * span_dx;
-                s32 b_num = b_row + step_b_x * span_dx;
-                for (s16 x = span_min_x; x <= span_max_x; ++x) {
-                    const u8 u = static_cast<u8>(u_num / area);
-                    const u8 v_coord = static_cast<u8>(v_num / area);
-                    const u16 texel = read_texel(texture, u, v_coord);
-                    if (profile_raster && texel == 0) {
-                        ++profile_transparent;
-                    }
-                    if (texel != 0) {
-                        const u8 mr =
-                            static_cast<u8>(clamp_u8_i(r_num / area));
-                        const u8 mg =
-                            static_cast<u8>(clamp_u8_i(g_num / area));
-                        const u8 mb =
-                            static_cast<u8>(clamp_u8_i(b_num / area));
-
-                        u16 out15 = texel;
-                        if (!raw_texture) {
-                            if (dither_enabled_) {
-                                out15 = modulate_texel_dithered_15bit(
-                                    texel, mr, mg, mb, x, y);
-                            }
-                            else {
-                                out15 =
-                                    modulate_texel_15bit(texel, mr, mg, mb);
-                            }
-                        }
-                        const bool texel_semi =
-                            semi_transparency_mode_ &&
-                            ((texel & 0x8000u) != 0);
-                        if (profile_raster && texel_semi) {
-                            ++profile_semi;
-                        }
-                        if (texel_semi) {
-                            set_pixel_clipped(x, y, out15, true);
-                        }
-                        else {
-                            write_pixel_opaque_clipped(x, y, out15);
-                        }
-                    }
-                    u_num += step_u_x;
-                    v_num += step_v_x;
-                    r_num += step_r_x;
-                    g_num += step_g_x;
-                    b_num += step_b_x;
-                }
-            }
-            w0_row += step_w0_y;
-            w1_row += step_w1_y;
-            w2_row += step_w2_y;
-            u_row += step_u_y;
-            v_row += step_v_y;
-            r_row += step_r_y;
-            g_row += step_g_y;
-            b_row += step_b_y;
-        }
-        if (profile_raster) {
-            sys_->add_gpu_raster_work(
-                profile_candidates, profile_covered, profile_covered,
-                texture.depth, profile_transparent, profile_semi);
-        }
-        return;
-    }
-    if (g_gpu_extreme_fast_mode) {
+    if (g_gpu_fast_mode && g_gpu_extreme_fast_mode) {
         const Color flat_color = average_color(v0.color, v1.color, v2.color);
         v0.color = flat_color;
         v1.color = flat_color;
@@ -3501,7 +3127,25 @@ void Gpu::draw_shaded_textured_triangle(Vertex v0, Vertex v1, Vertex v2) {
         draw_textured_triangle(v0, v1, v2, flat_color);
         return;
     }
-
+    const s32 area = edge(v0, v1, v2.x, v2.y);
+    if (area == 0) {
+        return;
+    }
+    const TriangleInterpolator interpolate(v0, v1, v2);
+    const Interpolant tex_u = interpolate.across(v0.u, v1.u, v2.u);
+    const Interpolant tex_v = interpolate.across(v0.v, v1.v, v2.v);
+    const Interpolant red =
+        interpolate.across(v0.color.r, v1.color.r, v2.color.r);
+    const Interpolant green =
+        interpolate.across(v0.color.g, v1.color.g, v2.color.g);
+    const Interpolant blue =
+        interpolate.across(v0.color.b, v1.color.b, v2.color.b);
+    if (area < 0) {
+        std::swap(v1, v2);
+    }
+    const bool edge0_top_left = is_top_left_edge(v1, v2);
+    const bool edge1_top_left = is_top_left_edge(v2, v0);
+    const bool edge2_top_left = is_top_left_edge(v0, v1);
     s16 min_x = std::min({ v0.x, v1.x, v2.x });
     s16 max_x = std::max({ v0.x, v1.x, v2.x });
     s16 min_y = std::min({ v0.y, v1.y, v2.y });
@@ -3510,8 +3154,16 @@ void Gpu::draw_shaded_textured_triangle(Vertex v0, Vertex v1, Vertex v2) {
     max_x = std::min(max_x, draw_x_max_);
     min_y = std::max(min_y, draw_y_min_);
     max_y = std::min(max_y, draw_y_max_);
-    if (max_x - min_x > 1023 || max_y - min_y > 511)
+    if (max_x - min_x > 1023 || max_y - min_y > 511) {
         return;
+    }
+
+    const TextureSampleState texture = prepare_texture_sample_state();
+    const bool profile_raster = g_profile_detailed_timing && sys_ != nullptr;
+    u64 profile_candidates = 0;
+    u64 profile_covered = 0;
+    u64 profile_transparent = 0;
+    u64 profile_semi = 0;
     if (profile_raster && min_x <= max_x && min_y <= max_y) {
         profile_candidates +=
             static_cast<u64>(static_cast<int>(max_x) - min_x + 1) *
@@ -3519,9 +3171,8 @@ void Gpu::draw_shaded_textured_triangle(Vertex v0, Vertex v1, Vertex v2) {
     }
 
     const bool raw_texture = (gp0_command_ & 0x1u) != 0;
-    const bool opaque_fast_path = !semi_transparency_mode_;
-    const float inv_area = 1.0f / static_cast<float>(area);
-
+    const bool dither = dither_enabled_;
+    const bool semi_enabled = semi_transparency_mode_;
     const s32 step_w0_x = -(v2.y - v1.y);
     const s32 step_w0_y = (v2.x - v1.x);
     const s32 step_w1_x = -(v0.y - v2.y);
@@ -3532,63 +3183,7 @@ void Gpu::draw_shaded_textured_triangle(Vertex v0, Vertex v1, Vertex v2) {
     s32 w0_row = edge(v1, v2, min_x, min_y);
     s32 w1_row = edge(v2, v0, min_x, min_y);
     s32 w2_row = edge(v0, v1, min_x, min_y);
-    const s32 step_u_x_num =
-        step_w0_x * static_cast<s32>(v0.u) + step_w1_x * static_cast<s32>(v1.u) +
-        step_w2_x * static_cast<s32>(v2.u);
-    const s32 step_u_y_num =
-        step_w0_y * static_cast<s32>(v0.u) + step_w1_y * static_cast<s32>(v1.u) +
-        step_w2_y * static_cast<s32>(v2.u);
-    const s32 step_v_x_num =
-        step_w0_x * static_cast<s32>(v0.v) + step_w1_x * static_cast<s32>(v1.v) +
-        step_w2_x * static_cast<s32>(v2.v);
-    const s32 step_v_y_num =
-        step_w0_y * static_cast<s32>(v0.v) + step_w1_y * static_cast<s32>(v1.v) +
-        step_w2_y * static_cast<s32>(v2.v);
-    const s32 step_r_x_num =
-        step_w0_x * static_cast<s32>(v0.color.r) +
-        step_w1_x * static_cast<s32>(v1.color.r) +
-        step_w2_x * static_cast<s32>(v2.color.r);
-    const s32 step_r_y_num =
-        step_w0_y * static_cast<s32>(v0.color.r) +
-        step_w1_y * static_cast<s32>(v1.color.r) +
-        step_w2_y * static_cast<s32>(v2.color.r);
-    const s32 step_g_x_num =
-        step_w0_x * static_cast<s32>(v0.color.g) +
-        step_w1_x * static_cast<s32>(v1.color.g) +
-        step_w2_x * static_cast<s32>(v2.color.g);
-    const s32 step_g_y_num =
-        step_w0_y * static_cast<s32>(v0.color.g) +
-        step_w1_y * static_cast<s32>(v1.color.g) +
-        step_w2_y * static_cast<s32>(v2.color.g);
-    const s32 step_b_x_num =
-        step_w0_x * static_cast<s32>(v0.color.b) +
-        step_w1_x * static_cast<s32>(v1.color.b) +
-        step_w2_x * static_cast<s32>(v2.color.b);
-    const s32 step_b_y_num =
-        step_w0_y * static_cast<s32>(v0.color.b) +
-        step_w1_y * static_cast<s32>(v1.color.b) +
-        step_w2_y * static_cast<s32>(v2.color.b);
-    s32 u_row_num = w0_row * static_cast<s32>(v0.u) +
-        w1_row * static_cast<s32>(v1.u) +
-        w2_row * static_cast<s32>(v2.u);
-    s32 v_row_num = w0_row * static_cast<s32>(v0.v) +
-        w1_row * static_cast<s32>(v1.v) +
-        w2_row * static_cast<s32>(v2.v);
-    s32 r_row_num = w0_row * static_cast<s32>(v0.color.r) +
-        w1_row * static_cast<s32>(v1.color.r) +
-        w2_row * static_cast<s32>(v2.color.r);
-    s32 g_row_num = w0_row * static_cast<s32>(v0.color.g) +
-        w1_row * static_cast<s32>(v1.color.g) +
-        w2_row * static_cast<s32>(v2.color.g);
-    s32 b_row_num = w0_row * static_cast<s32>(v0.color.b) +
-        w1_row * static_cast<s32>(v1.color.b) +
-        w2_row * static_cast<s32>(v2.color.b);
 
-    const float du_dx = static_cast<float>(step_u_x_num) * inv_area;
-    const float dv_dx = static_cast<float>(step_v_x_num) * inv_area;
-    const float dr_dx = static_cast<float>(step_r_x_num) * inv_area;
-    const float dg_dx = static_cast<float>(step_g_x_num) * inv_area;
-    const float db_dx = static_cast<float>(step_b_x_num) * inv_area;
     for (s16 y = min_y; y <= max_y; ++y) {
         s16 span_min_x = 0;
         s16 span_max_x = -1;
@@ -3597,72 +3192,52 @@ void Gpu::draw_shaded_textured_triangle(Vertex v0, Vertex v1, Vertex v2) {
                 step_w0_x, step_w1_x, step_w2_x,
                 edge0_top_left, edge1_top_left, edge2_top_left,
                 span_min_x, span_max_x)) {
-            const s32 span_dx =
-                static_cast<s32>(span_min_x) - static_cast<s32>(min_x);
             if (profile_raster) {
                 profile_covered += static_cast<u64>(
                     static_cast<int>(span_max_x) -
                     static_cast<int>(span_min_x) + 1);
             }
-            float u_value =
-                static_cast<float>(u_row_num + step_u_x_num * span_dx) * inv_area;
-            float v_value =
-                static_cast<float>(v_row_num + step_v_x_num * span_dx) * inv_area;
-            float r_value =
-                static_cast<float>(r_row_num + step_r_x_num * span_dx) * inv_area;
-            float g_value =
-                static_cast<float>(g_row_num + step_g_x_num * span_dx) * inv_area;
-            float b_value =
-                static_cast<float>(b_row_num + step_b_x_num * span_dx) * inv_area;
+            u32 u = tex_u.at(span_min_x, y);
+            u32 v = tex_v.at(span_min_x, y);
+            u32 r = red.at(span_min_x, y);
+            u32 g = green.at(span_min_x, y);
+            u32 b = blue.at(span_min_x, y);
             for (s16 x = span_min_x; x <= span_max_x; ++x) {
-                const u8 u =
-                    static_cast<u8>(static_cast<s32>(u_value) & 0xFF);
-                const u8 v_coord =
-                    static_cast<u8>(static_cast<s32>(v_value) & 0xFF);
-                const u16 texel = read_texel(texture, u, v_coord);
-                if (profile_raster && texel == 0) {
-                    ++profile_transparent;
-                }
+                const u16 texel = read_texel(
+                    texture, Interpolant::to_u8(u), Interpolant::to_u8(v));
                 if (texel != 0) {
-                    const u8 mr = static_cast<u8>(std::clamp(static_cast<int>(r_value), 0, 255));
-                    const u8 mg = static_cast<u8>(std::clamp(static_cast<int>(g_value), 0, 255));
-                    const u8 mb = static_cast<u8>(std::clamp(static_cast<int>(b_value), 0, 255));
-
                     u16 out15 = texel;
                     if (!raw_texture) {
-                        if (dither_enabled_) {
-                            out15 = modulate_texel_dithered_15bit(texel, mr, mg, mb, x, y);
-                        }
-                        else {
-                            out15 = modulate_texel_15bit(texel, mr, mg, mb);
-                        }
+                        const u8 mr = Interpolant::to_u8(r);
+                        const u8 mg = Interpolant::to_u8(g);
+                        const u8 mb = Interpolant::to_u8(b);
+                        out15 = dither
+                            ? modulate_texel_dithered_15bit(texel, mr, mg, mb, x, y)
+                            : modulate_texel_15bit(texel, mr, mg, mb);
                     }
-                    if (opaque_fast_path) {
-                        write_pixel_opaque_clipped(x, y, out15);
-                    }
-                    else {
-                        const bool texel_semi = (texel & 0x8000u) != 0;
-                        if (profile_raster && texel_semi) {
+                    if (semi_enabled && (texel & 0x8000u) != 0) {
+                        if (profile_raster) {
                             ++profile_semi;
                         }
-                        set_pixel_clipped(x, y, out15, texel_semi);
+                        set_pixel_clipped(x, y, out15, true);
+                    }
+                    else {
+                        write_pixel_opaque_clipped(x, y, out15);
                     }
                 }
-                u_value += du_dx;
-                v_value += dv_dx;
-                r_value += dr_dx;
-                g_value += dg_dx;
-                b_value += db_dx;
+                else if (profile_raster) {
+                    ++profile_transparent;
+                }
+                u += tex_u.step_x;
+                v += tex_v.step_x;
+                r += red.step_x;
+                g += green.step_x;
+                b += blue.step_x;
             }
         }
         w0_row += step_w0_y;
         w1_row += step_w1_y;
         w2_row += step_w2_y;
-        u_row_num += step_u_y_num;
-        v_row_num += step_v_y_num;
-        r_row_num += step_r_y_num;
-        g_row_num += step_g_y_num;
-        b_row_num += step_b_y_num;
     }
     if (profile_raster) {
         sys_->add_gpu_raster_work(
@@ -3685,6 +3260,13 @@ bool Gpu::draw_textured_triangle_pgxp(const Vertex &p0, const Vertex &p1,
         }
     };
     const Vertex *pv[3] = { &p0, &p1, &p2 };
+    const auto on_pixel = [](const Vertex &v) {
+        return v.fx == static_cast<float>(v.x) && v.fy == static_cast<float>(v.y);
+    };
+    if (p0.w == p1.w && p1.w == p2.w && on_pixel(p0) && on_pixel(p1) &&
+        on_pixel(p2)) {
+        return false; // nothing to correct; the console's own stepping is exact
+    }
     const double area =
         (static_cast<double>(p1.fx) - p0.fx) * (static_cast<double>(p2.fy) - p0.fy) -
         (static_cast<double>(p1.fy) - p0.fy) * (static_cast<double>(p2.fx) - p0.fx);
@@ -3765,15 +3347,14 @@ bool Gpu::draw_textured_triangle_pgxp(const Vertex &p0, const Vertex &p1,
     s32 w1_row = edge(v2, v0, min_x, min_y);
     s32 w2_row = edge(v0, v1, min_x, min_y);
 
-    // Floor with a little slack so values that are mathematically integral
-    // do not drop a texel to float error. 1e-6 stays below the smallest real
-    // fraction an integer triangle can produce (1/area, area <= 2^19).
+    // The console starts its interpolators half a unit up, so round to the
+    // nearest value here too; PGXP must not shift textures by half a texel.
     const auto to_coord = [](double value, u8 lo, u8 hi) {
-        const int c = static_cast<int>(std::floor(value + 1.0e-6));
+        const int c = static_cast<int>(std::floor(value + 0.5));
         return static_cast<u8>(std::clamp(c, static_cast<int>(lo), static_cast<int>(hi)));
     };
     const auto to_channel = [](double value) {
-        return static_cast<u8>(std::clamp(static_cast<int>(std::floor(value + 1.0e-6)), 0, 255));
+        return static_cast<u8>(std::clamp(static_cast<int>(std::floor(value + 0.5)), 0, 255));
     };
 
     for (s16 y = min_y; y <= max_y; ++y) {
@@ -3964,11 +3545,12 @@ GpuHwCommand Gpu::hw_draw_state(bool textured, bool raw, bool sprite) const {
         (force_set_mask_bit_ ? gpu_hw::kSetMask : 0u) |
         (check_mask_before_draw_ ? gpu_hw::kCheckMask : 0u) |
         (sprite ? gpu_hw::kSprite : 0u));
-    // The PS1 dithers gouraud-shaded and texture-modulated polygons and lines,
-    // never rectangles.
+    // The PS1 dithers gouraud-shaded and texture-modulated polygons and every
+    // line, never rectangles.
     const u8 op = static_cast<u8>(gp0_command_);
-    const bool gouraud = op >= 0x20 && op <= 0x5F && (op & 0x10u) != 0;
-    if (dither_enabled_ && !sprite && (textured ? !raw : gouraud)) {
+    const bool line = op >= 0x40 && op <= 0x5F;
+    const bool gouraud = op >= 0x20 && op <= 0x3F && (op & 0x10u) != 0;
+    if (dither_enabled_ && !sprite && (textured ? !raw : gouraud || line)) {
         cmd.flags |= gpu_hw::kDither;
     }
     cmd.semi_mode = semi_transparency_;
@@ -4091,11 +3673,11 @@ void Gpu::hw_record_rect(s16 x, s16 y, u16 w, u16 h, Color c, bool textured,
     const GpuHwCommand state = hw_draw_state(textured, raw, true);
     // Texel coordinates at the rectangle edges; a fragment inside column dx
     // interpolates to u + dx + f (0 < f < 1) and floors to u + dx. Flipped
-    // rectangles run backwards so they floor to u + w - 1 - dx.
-    const float u0 = tex_rect_x_flip_ ? static_cast<float>(u) + w : u;
-    const float u1 = tex_rect_x_flip_ ? static_cast<float>(u) : static_cast<float>(u) + w;
-    const float v0 = tex_rect_y_flip_ ? static_cast<float>(v) + h : v;
-    const float v1 = tex_rect_y_flip_ ? static_cast<float>(v) : static_cast<float>(v) + h;
+    // rectangles run backwards so they floor to (u | 1) - dx and v - dy.
+    const float u0 = tex_rect_x_flip_ ? static_cast<float>(u | 1) + 1.0f : u;
+    const float u1 = tex_rect_x_flip_ ? u0 - w : u0 + w;
+    const float v0 = tex_rect_y_flip_ ? static_cast<float>(v) + 1.0f : v;
+    const float v1 = tex_rect_y_flip_ ? v0 - h : v0 + h;
     const auto corner = [&](float px, float py, float pu, float pv) {
         GpuHwVertex out;
         out.x = px;

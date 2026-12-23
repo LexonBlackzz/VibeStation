@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <vector>
@@ -452,6 +453,248 @@ void test_pad_ports() {
   report("pad_empty_port2_stays_silent", !port2);
 }
 
+// ── GPU ────────────────────────────────────────────────────────────────
+// These draw the scenes of ps1-tests' GPU programs and compare the result
+// with the VRAM captures of a real console that ship with them. The expected
+// values are hashes of the captured pixels, without the mask bit.
+
+constexpr u32 kGp0 = 0x1F801810u;
+
+u32 gpu_xy(int x, int y) {
+  return (static_cast<u32>(x) & 0xFFFFu) | (static_cast<u32>(y) << 16);
+}
+
+void gp0(System &sys, std::initializer_list<u32> words) {
+  for (const u32 word : words) {
+    sys.write32(kGp0, word);
+  }
+}
+
+void gpu_open_drawing_area(System &sys, bool dither) {
+  gp0(sys, {0xE1000400u | (dither ? 0x200u : 0u), 0xE2000000u, 0xE3000000u,
+            0xE4000000u | 1023u | (511u << 10), 0xE5000000u, 0xE6000000u});
+}
+
+void gpu_fill_vram_white(System &sys) {
+  for (const int x : {0, 512}) {
+    for (const int y : {0, 256}) {
+      gp0(sys, {0x02FFFFFFu, gpu_xy(x, y), gpu_xy(512, 256)});
+    }
+  }
+}
+
+u64 vram_hash(System &sys, int x, int y, int w, int h,
+              u64 hash = 0xCBF29CE484222325ULL) {
+  const u16 *vram = sys.gpu().vram();
+  for (int py = y; py < y + h; ++py) {
+    for (int px = x; px < x + w; ++px) {
+      hash = (hash ^ (vram[py * 1024 + px] & 0x7FFFu)) * 0x100000001B3ULL;
+    }
+  }
+  return hash;
+}
+
+void report_hash(const char *name, u64 got, u64 console) {
+  report(name, got == console,
+         format("got=%016llX console=%016llX",
+                static_cast<unsigned long long>(got),
+                static_cast<unsigned long long>(console)));
+}
+
+void test_gpu_interpolation_console_capture() {
+  auto sys = make_system();
+  gpu_open_drawing_area(*sys, false);
+  gp0(*sys, {0xA0000000u, gpu_xy(512, 0), gpu_xy(2, 1), 0x03E0001Fu});
+  // Row i holds a strip i pixels wide whose u runs from texel 0 to texel 1.
+  for (int i = 0; i < 256; ++i) {
+    gp0(*sys, {0x2C808080u, gpu_xy(0, i), 0x00000000u, gpu_xy(i, i),
+               0x01080001u, gpu_xy(0, i + 1), 0x00000000u, gpu_xy(i, i + 1),
+               0x00000001u});
+  }
+  const auto colour_ramps = [&](int x, bool dither) {
+    gpu_open_drawing_area(*sys, dither);
+    for (int i = 0; i < 256; ++i) {
+      gp0(*sys, {0x380000FFu, gpu_xy(x, 256 + i), 0x0000FF00u,
+                 gpu_xy(x + i, 256 + i), 0x000000FFu, gpu_xy(x, 257 + i),
+                 0x0000FF00u, gpu_xy(x + i, 257 + i)});
+    }
+  };
+  colour_ramps(0, false);
+  colour_ramps(256, true);
+  report_hash("gpu_texture_coordinates_match_console",
+              vram_hash(*sys, 0, 0, 256, 256), 0x0F299ECCF232298DULL);
+  report_hash("gpu_colour_ramps_match_console",
+              vram_hash(*sys, 0, 256, 256, 256), 0x39CFDD5BF757C042ULL);
+  report_hash("gpu_dithered_ramps_match_console",
+              vram_hash(*sys, 256, 256, 256, 256), 0x24857155AE6A9AABULL);
+
+  // Three large shaded triangles on white, the last one dithered.
+  auto tri = make_system();
+  gpu_open_drawing_area(*tri, false);
+  gpu_fill_vram_white(*tri);
+  const auto triangle = [&](int cx, int cy, int size) {
+    const float h = static_cast<float>(size) * 0.866025f;
+    gp0(*tri, {0x300000FFu,
+               gpu_xy(cx - size / 2, static_cast<int>(cy + h / 2)), 0x0000FF00u,
+               gpu_xy(cx + size / 2, static_cast<int>(cy + h / 2)), 0x00FF0000u,
+               gpu_xy(cx, static_cast<int>(cy - h / 2))});
+  };
+  triangle(160, 120, 240);
+  triangle(768, 256, 500);
+  gpu_open_drawing_area(*tri, true);
+  triangle(160, 360, 240);
+  report_hash("gpu_shaded_triangles_match_console",
+              vram_hash(*tri, 0, 0, 1024, 512), 0xA1C558A466507D56ULL);
+}
+
+void test_gpu_sprite_flip_console_capture() {
+  auto sys = make_system();
+  gpu_open_drawing_area(*sys, false);
+  gpu_fill_vram_white(*sys);
+  gp0(*sys, {0xA0000000u, gpu_xy(640, 0), gpu_xy(256, 256)});
+  for (u32 i = 0; i < 0x10000u; i += 2) {
+    // The program stops one short, so the last texel keeps the background.
+    const u32 high = i + 1 == 0xFFFFu ? 0x7FFFu : i + 1;
+    gp0(*sys, {i | (high << 16)});
+  }
+  const auto sprite = [&](int x, int y, int size, bool flip_x, bool flip_y) {
+    gp0(*sys, {0xE100050Au | (flip_x ? 0x1000u : 0u) | (flip_y ? 0x2000u : 0u),
+               0x64808080u, gpu_xy(x, y), 0x00000000u, gpu_xy(size, size)});
+  };
+  sprite(0, 0, 256, false, false);
+  sprite(260, 0, 256, true, false);
+  sprite(0, 260, 256, false, true);
+  sprite(714, 260, 64, true, true);
+  report_hash("gpu_sprite_x_flip_matches_console",
+              vram_hash(*sys, 260, 0, 256, 256), 0xEA4B689E195DC760ULL);
+  report_hash("gpu_sprite_y_flip_matches_console",
+              vram_hash(*sys, 0, 260, 256, 252), 0xC389436F0F8F84DAULL);
+  report_hash("gpu_small_sprite_xy_flip_matches_console",
+              vram_hash(*sys, 714, 260, 64, 64), 0x5C2259E26ECB2760ULL);
+}
+
+void test_gpu_lines_console_capture() {
+  auto sys = make_system();
+  gpu_open_drawing_area(*sys, false);
+  gpu_fill_vram_white(*sys);
+  const auto line = [&](int x0, int y0, int x1, int y1, u32 c0, u32 c1) {
+    gp0(*sys, {0x50000000u | c0, gpu_xy(x0, y0), c1, gpu_xy(x1, y1)});
+  };
+  const auto flat = [&](int x0, int y0, int x1, int y1, u32 colour) {
+    gp0(*sys, {0x40000000u | colour, gpu_xy(x0, y0), gpu_xy(x1, y1)});
+  };
+  for (int i = 0; i < 10; ++i) {
+    flat(16, 16 + i * 8, 96, 16 + i * 9, 0);
+    flat(110 + i * 8, 16, 110 + i * 9, 96, 0);
+  }
+  for (int i = 0; i < 20; ++i) {
+    flat(200, 16 + i * 4, 200 + i, 17 + i * 4, 0);
+  }
+  for (const int x : {16, 84}) {
+    gpu_open_drawing_area(*sys, x == 84);
+    for (int i = 0; i < 64; ++i) {
+      flat(x, 100 + i, x + i, 100 + i, 0x0000AAu);
+      line(x, 166 + i, x + i, 166 + i, 0x000000u, 0x0000FFu);
+    }
+  }
+  for (const u32 command : {0x480000AAu, 0x4A0000AAu}) {
+    const int x = command == 0x480000AAu ? 150 : 210;
+    gp0(*sys, {command, gpu_xy(x, 100), gpu_xy(x + 32, 100),
+               gpu_xy(x + 32, 132), gpu_xy(x, 100), 0x55555555u});
+  }
+  report_hash("gpu_lines_match_console",
+              vram_hash(*sys, 0, 138, 149, 102,
+                        vram_hash(*sys, 0, 0, 320, 138)),
+              0x7F5BD5086F1ADAB1ULL);
+}
+
+void test_gpu_sprites_are_not_dithered() {
+  // ps1-tests' gpu/rectangles capture: dithering never applies to rectangles.
+  auto sys = make_system();
+  gpu_open_drawing_area(*sys, false);
+  gp0(*sys, {0xA0000000u, gpu_xy(640, 0), gpu_xy(16, 16)});
+  for (u32 i = 0; i < 256; i += 2) {
+    gp0(*sys, {(i * 0x7Bu & 0x7FFFu) | (((i + 1) * 0x7Bu & 0x7FFFu) << 16)});
+  }
+  for (const u32 dither : {0u, 0x200u}) {
+    gp0(*sys, {0xE100050Au | dither, 0x64305070u,
+               gpu_xy(dither != 0 ? 32 : 0, 0), 0u, gpu_xy(16, 16)});
+  }
+  const u64 plain = vram_hash(*sys, 0, 0, 16, 16);
+  const u64 dithered = vram_hash(*sys, 32, 0, 16, 16);
+  report("gpu_sprites_ignore_dithering", plain == dithered,
+         format("plain=%016llX dithered=%016llX",
+                static_cast<unsigned long long>(plain),
+                static_cast<unsigned long long>(dithered)));
+}
+
+void test_gpu_overlapping_copy_console_capture() {
+  auto sys = make_system();
+  gpu_open_drawing_area(*sys, false);
+  constexpr int kSizes[] = {2, 8, 15, 16, 16, 16, 16};
+  constexpr int kCell = 42;
+  u64 hash = 0xCBF29CE484222325ULL;
+  for (int row = 0; row < 7; ++row) {
+    const int size = kSizes[row];
+    const int shift_x = (row == 4 || row == 6) ? 1 : 0;
+    const int shift_y = (row == 5 || row == 6) ? 1 : 0;
+    for (int column = 1; column <= 21; ++column) {
+      const int x = column * kCell + 4;
+      const int y = row * kCell + 4;
+      for (int py = 0; py < size; ++py) {
+        for (int px = 0; px < size; ++px) {
+          gp0(*sys, {0xA0000000u, gpu_xy(x + px, y + py), gpu_xy(1, 1),
+                     static_cast<u32>(py * 2 * 32 + px * 2)});
+        }
+      }
+      const int dx = (column - 1) % 7 - 3;
+      const int dy = (column - 1) / 7 - 1;
+      gp0(*sys, {0x80000000u, gpu_xy(x + shift_x, y + shift_y),
+                 gpu_xy(x + shift_x + dx, y + shift_y + dy),
+                 gpu_xy(size, size)});
+      hash = vram_hash(*sys, column * kCell + 1, row * kCell + 1, 41, 30, hash);
+    }
+  }
+  report_hash("gpu_overlapping_copy_matches_console", hash,
+              0x4483EE8475FF37FFULL);
+}
+
+void test_gpu_status_and_draw_mode() {
+  auto sys = make_system();
+  gpu_open_drawing_area(*sys, false);
+  gp0(*sys, {0xC0000000u, gpu_xy(0, 0), gpu_xy(2, 2)});
+  const u32 reading = sys->read32(kGp1);
+  report("gpu_status_stays_ready_for_dma_while_vram_is_read",
+         (reading & 0x18000000u) == 0x18000000u, format("stat=%08X", reading));
+  sys->read32(kGp0);
+  sys->read32(kGp0);
+
+  // The texture-disable bit only sticks once GP1(09h) allows it.
+  gp0(*sys, {0xE1000FFFu});
+  const u32 locked = sys->read32(kGp1);
+  report("gpu_texture_disable_is_ignored_until_allowed",
+         (locked & 0x87FFu) == 0x07FFu, format("stat=%08X", locked));
+  sys->write32(kGp1, 0x09000001u);
+  gp0(*sys, {0xE1000FFFu});
+  const u32 allowed = sys->read32(kGp1);
+  sys->write32(kGp1, 0x09000000u);
+  const u32 kept = sys->read32(kGp1);
+  gp0(*sys, {0xE1000FFFu});
+  const u32 cleared = sys->read32(kGp1);
+  report("gpu_texture_disable_follows_gp1_09",
+         (allowed & 0x8000u) != 0 && (kept & 0x8000u) != 0 &&
+             (cleared & 0x8000u) == 0,
+         format("allowed=%08X kept=%08X cleared=%08X", allowed, kept, cleared));
+  // Textured polygons carry the same bit in their texture page.
+  sys->write32(kGp1, 0x09000001u);
+  gp0(*sys, {0xE1000600u});
+  gp0(*sys, {0x24808080u, gpu_xy(0, 0), 0u, gpu_xy(1, 0), 0x09FF0000u,
+             gpu_xy(0, 1), 0u});
+  const u32 polygon = sys->read32(kGp1);
+  report("gpu_polygon_texture_page_updates_draw_mode",
+         (polygon & 0x87FFu) == 0x87FFu, format("stat=%08X", polygon));
+}
+
 } // namespace
 
 int run_hw_accuracy_tests() {
@@ -462,6 +705,12 @@ int run_hw_accuracy_tests() {
   test_spu_repeat_address();
   test_spu_capture_buffers();
   test_pad_ports();
+  test_gpu_interpolation_console_capture();
+  test_gpu_sprite_flip_console_capture();
+  test_gpu_lines_console_capture();
+  test_gpu_sprites_are_not_dithered();
+  test_gpu_overlapping_copy_console_capture();
+  test_gpu_status_and_draw_mode();
   std::printf("HW_TEST_SUMMARY checks=%d failures=%d\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 2;
 }

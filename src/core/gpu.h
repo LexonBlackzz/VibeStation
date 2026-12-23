@@ -227,7 +227,6 @@ private:
   // Source RAM address of each gp0_buffer_ word (Pgxp::kNoSource if unknown).
   std::vector<u32> gp0_buffer_src_;
   u32 gp0_word_source_ = Pgxp::kNoSource;
-  std::vector<u16> vram_copy_buffer_;
   u32 gp0_words_remaining_ = 0;
   u32 gp0_command_ = 0;
   enum class Gp0Mode { Command, VramWrite, VramRead };
@@ -256,6 +255,7 @@ private:
   bool dither_enabled_ = false;
   bool draw_to_display_ = false;
   bool texture_disable_ = false;
+  bool texture_disable_allowed_ = false; // GP1(09h)
   bool semi_transparency_mode_ = false;
   u8 semi_transparency_ = 0;
   bool tex_rect_x_flip_ = false;
@@ -300,6 +300,7 @@ private:
   void gp0_image_load();
   void gp0_image_store();
   void gp0_vram_copy();
+  void set_polygon_texpage(u16 value);
   void gp0_textured_tri();
   void gp0_shaded_textured_tri();
   void gp0_shaded_textured_quad();
