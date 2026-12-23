@@ -328,7 +328,8 @@ void CdRom::save_state(std::vector<u8>& buf) const {
   write_val(bin_size_);
   write_val(static_cast<s32>(seek_target_lba_));
   write_val(static_cast<u8>(seek_target_valid_));
-  write_val(static_cast<u8>(seek_complete_));
+  write_val(static_cast<u8>((seek_complete_ ? 1u : 0u) |
+                            (static_cast<u8>(pending_seek_) << 1)));
   write_val(static_cast<u8>(read_whole_sector_));
   write_val(static_cast<u8>(pending_read_start_));
   write_val(static_cast<u8>(read_startup_pending_));
@@ -473,7 +474,12 @@ void CdRom::restore_state(const u8*& pos, size_t& remaining) {
   read_val(bin_size_);
   { s32 v; read_val(v); seek_target_lba_ = v; }
   { u8 v; read_val(v); seek_target_valid_ = v != 0; }
-  { u8 v; read_val(v); seek_complete_ = v != 0; }
+  {
+    u8 v;
+    read_val(v);
+    seek_complete_ = (v & 1u) != 0;
+    pending_seek_ = static_cast<PendingSeek>((v >> 1) & 3u);
+  }
   { u8 v; read_val(v); read_whole_sector_ = v != 0; }
   { u8 v; read_val(v); pending_read_start_ = v != 0; }
   { u8 v; read_val(v); read_startup_pending_ = v != 0; }

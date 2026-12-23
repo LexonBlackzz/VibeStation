@@ -259,6 +259,9 @@ private:
   int seek_target_lba_ = 0;
   bool seek_target_valid_ = false;
   bool seek_complete_ = false;
+  // A SeekL/SeekP that still owes its INT2; it comes when the head arrives.
+  enum class PendingSeek : u8 { None = 0, Logical = 1, Physical = 2 };
+  PendingSeek pending_seek_ = PendingSeek::None;
   bool read_whole_sector_ = false;
   bool pending_read_start_ = false;
   bool read_startup_pending_ = false;
@@ -296,7 +299,8 @@ private:
   void cmd_pause();
   void cmd_init();
   void cmd_setmode();
-  void cmd_seekl();
+  void cmd_seek(bool logical);
+  void finish_seek_command();
   void cmd_getid();
   void cmd_reads();
   void cmd_test();

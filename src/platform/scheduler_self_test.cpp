@@ -950,6 +950,142 @@ void test_cdrom_abandoned_sectors() {
   check("cdrom_full_reads_see_every_sector", 0x80, 2048, true);
 }
 
+// A drive with a test disc that answers one command at a time.
+class CdRig {
+public:
+  explicit CdRig(const std::filesystem::path &bin) : sys_(make_system()) {
+    sys_->load_game(bin.string(), "");
+    cd_prepare(*sys_);
+  }
+  struct Answer {
+    int irq = 0;
+    std::vector<u8> bytes;
+    u64 cycles = 0; // from the call to the interrupt
+  };
+  // Sends a command and returns its first interrupt.
+  Answer command(u8 code, const std::vector<u8> &params = {}) {
+    sys_->write8(kCdIndex, 0);
+    for (const u8 b : params) {
+      sys_->write8(kCdReg2, b);
+    }
+    cd_send_command(*sys_, code);
+    return wait();
+  }
+  Answer wait(u64 limit = 40000000u) {
+    Answer answer;
+    for (; answer.cycles < limit; answer.cycles += 500u) {
+      tick_clock(*sys_, 500u);
+      sync_cd_now(*sys_);
+      sys_->write8(kCdIndex, 1);
+      answer.irq = sys_->read8(kCdReg3) & 7;
+      if (answer.irq != 0) {
+        for (int i = 0; i < 16; ++i) {
+          answer.bytes.push_back(sys_->read8(kCdReg1));
+        }
+        sys_->write8(kCdReg3, 0x1Fu);
+        sys_->write8(kCdIndex, 0);
+        return answer;
+      }
+      sys_->write8(kCdIndex, 0);
+    }
+    return answer;
+  }
+  static std::vector<u8> msf(int lba) {
+    const auto abs = test_abs_msf(lba);
+    return {abs[0], abs[1], abs[2]};
+  }
+
+private:
+  std::unique_ptr<System> sys_;
+};
+
+// ps1-tests' cdrom/getloc on a console: a seek answers INT2 with status 0x02
+// once the head has arrived, and the position commands then report the target.
+void test_cdrom_seek_completion() {
+  const auto bin = libcrypt_temp_dir() / "seek.bin";
+  write_test_bin(bin, 400);
+  constexpr int kTarget = 316; // 00:06:16
+  char detail[128];
+
+  CdRig rig(bin);
+  rig.command(0x02, CdRig::msf(kTarget));
+  const auto ack = rig.command(0x15); // SeekL
+  const auto done = rig.wait();
+  const auto stat = rig.command(0x01);
+  std::snprintf(detail, sizeof(detail), "ack=%d done=%d/%02X after %llu cycles, stat=%02X",
+                ack.irq, done.irq, done.bytes[0],
+                static_cast<unsigned long long>(done.cycles), stat.bytes[0]);
+  report("cdrom_seek_answers_when_the_head_arrives",
+         ack.irq == 3 && done.irq == 2 && done.bytes[0] == 0x02 &&
+             done.cycles > 3000000u && stat.irq == 3 && stat.bytes[0] == 0x02,
+         detail);
+
+  const auto header = rig.command(0x10); // GetlocL
+  const auto target = CdRig::msf(kTarget);
+  std::snprintf(detail, sizeof(detail), "irq=%d %02X:%02X:%02X mode %d",
+                header.irq, header.bytes[0], header.bytes[1], header.bytes[2],
+                header.bytes[3]);
+  report("cdrom_getlocl_works_after_a_seek",
+         header.irq == 3 && std::equal(target.begin(), target.end(),
+                                       header.bytes.begin()),
+         detail);
+  const auto position = rig.command(0x11); // GetlocP
+  std::snprintf(detail, sizeof(detail), "irq=%d %02X:%02X:%02X", position.irq,
+                position.bytes[5], position.bytes[6], position.bytes[7]);
+  report("cdrom_getlocp_works_after_a_seek",
+         position.irq == 3 && std::equal(target.begin(), target.end(),
+                                         position.bytes.begin() + 5),
+         detail);
+
+  // The head is already there, so a read must not seek again: seek and read
+  // together take as long as a read that has to seek by itself.
+  const auto read = rig.command(0x06); // ReadN
+  const auto first = rig.wait();
+  CdRig direct(bin);
+  direct.command(0x02, CdRig::msf(kTarget));
+  const auto direct_read = direct.command(0x06);
+  const auto direct_first = direct.wait();
+  const u64 split = ack.cycles + done.cycles + read.cycles + first.cycles;
+  const u64 whole = direct_read.cycles + direct_first.cycles;
+  std::snprintf(detail, sizeof(detail), "seek+read=%llu read=%llu irq=%d/%d",
+                static_cast<unsigned long long>(split),
+                static_cast<unsigned long long>(whole), first.irq,
+                direct_first.irq);
+  report("cdrom_read_after_seek_does_not_seek_twice",
+         first.irq == 1 && direct_first.irq == 1 && split < whole + 200000u &&
+             first.cycles < 1000000u,
+         detail);
+
+  // A read started before the seek has finished replaces it.
+  CdRig cut(bin);
+  cut.command(0x02, CdRig::msf(kTarget));
+  cut.command(0x15);
+  cut.command(0x06);
+  const auto next = cut.wait();
+  std::snprintf(detail, sizeof(detail), "irq=%d", next.irq);
+  report("cdrom_read_cancels_a_running_seek", next.irq == 1, detail);
+
+  // "It only fails on first power-on": Init keeps the last header.
+  rig.command(0x09); // Pause
+  rig.wait();
+  rig.command(0x0A); // Init
+  rig.wait();
+  const auto after_init = rig.command(0x10);
+  CdRig fresh(bin);
+  const auto power_on = fresh.command(0x10);
+  std::snprintf(detail, sizeof(detail), "after init=%d power-on=%d",
+                after_init.irq, power_on.irq);
+  report("cdrom_getlocl_survives_init",
+         after_init.irq == 3 && power_on.irq == 5, detail);
+
+  const auto pregap = fresh.command(0x02, {0x00, 0x00, 0x30});
+  const auto invalid = fresh.command(0x02, {0x00, 0x60, 0x00});
+  std::snprintf(detail, sizeof(detail), "00:00:30=%d 00:60:00=%d", pregap.irq,
+                invalid.irq);
+  report("cdrom_setloc_accepts_the_pregap", pregap.irq == 3 && invalid.irq == 5,
+         detail);
+}
+
 void test_libcrypt_getlocp_stale() {
   const auto dir = libcrypt_temp_dir();
   const auto bin = dir / "drive.bin";
@@ -990,6 +1126,7 @@ int run_scheduler_self_tests(const std::string &bios_path) {
   test_libcrypt_sbi_parse();
   test_libcrypt_getlocp_stale();
   test_cdrom_abandoned_sectors();
+  test_cdrom_seek_completion();
   std::printf("SCHED_TEST_SUMMARY checks=%d failures=%d\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 2;
 }

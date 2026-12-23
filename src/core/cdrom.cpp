@@ -423,6 +423,7 @@ void CdRom::reset() {
   data_request_ = false;
 
   state_ = State::Idle;
+  pending_seek_ = PendingSeek::None;
   pending_second_ = {};
   pending_async_irq_ = {};
   pending_irqs_.clear();
@@ -708,6 +709,7 @@ bool CdRom::swap_disc_image(const std::string &bin_path,
   // Keep controller configuration (notably IRQ enable) intact for hot-swap,
   // but clear in-flight transfer/decoder state from the previous disc.
   state_ = State::Idle;
+  pending_seek_ = PendingSeek::None;
   pending_second_ = {};
   pending_async_irq_ = {};
   pending_irqs_.clear();
@@ -910,12 +912,14 @@ u8 CdRom::stat_byte() const {
   return stat;
 }
 
+constexpr int kInvalidLba = -1000000;
+
 int CdRom::msf_to_lba(u8 mm, u8 ss, u8 ff) const {
   const int m = from_bcd(mm);
   const int s = from_bcd(ss);
   const int f = from_bcd(ff);
   if (m < 0 || s < 0 || s >= 60 || f < 0 || f >= 75) {
-    return -1;
+    return kInvalidLba;
   }
   return (m * 60 * 75 + s * 75 + f) - 150;
 }
@@ -976,7 +980,11 @@ void CdRom::schedule_second_response(int delay_cycles, u8 irq,
   pending_second_.response = std::move(response);
 }
 
+// Head travel plus settling, ~200 ms at 33.8688 MHz.
+constexpr int kSeekCycles = 6774000;
+
 void CdRom::start_read_stream(bool reads_mode) {
+  pending_seek_ = PendingSeek::None;
   clear_read_buffers_for_new_stream();
   ++stream_generation_;
   stream_start_lba_ = seek_target_valid_ ? seek_target_lba_ : read_lba_;
@@ -1002,8 +1010,7 @@ void CdRom::start_read_stream(bool reads_mode) {
     // Games depend on this delay to set up their sector handlers before
     // the first data IRQ arrives. Delivering sectors too early causes
     // FMV streams to skip frame headers and gameplay data corruption.
-    constexpr int kSeekStartupCycles = 6774000;
-    pending_cycles_ = std::max(1, kSeekStartupCycles);
+    pending_cycles_ = kSeekCycles;
   } else {
     state_ = State::Reading;
     pending_read_start_ = false;
@@ -2157,7 +2164,8 @@ void CdRom::cmd_setloc() {
   }
 
   const int target = msf_to_lba(param_fifo_[0], param_fifo_[1], param_fifo_[2]);
-  if (target < 0) {
+  // Addresses before 00:02:00 are the pregap, which a console accepts.
+  if (target == kInvalidLba) {
     enqueue_irq(5, make_error_response(stat_byte(), 0x10u));
     return;
   }
@@ -2205,6 +2213,7 @@ void CdRom::cmd_play() {
 
   motor_on_ = true;
   cdda_playing_ = true;
+  pending_seek_ = PendingSeek::None;
   state_ = State::Reading;
   pending_cycles_ = std::max(1, read_period_cycles_);
   enqueue_irq(3, {stat_byte()});
@@ -2270,8 +2279,9 @@ void CdRom::cmd_init() {
   read_startup_pending_ = false;
   pending_reads_mode_ = false;
   state_ = State::Idle;
-  last_sector_location_ = {};
-  last_sector_location_valid_ = false;
+  pending_seek_ = PendingSeek::None;
+  // The last sector header stays readable; GetlocL only fails before the
+  // first sector after power-on.
   last_sector_lba_ = -1;
   refresh_read_period();
   enqueue_irq(3, {stat_byte()});
@@ -2322,7 +2332,7 @@ void CdRom::cmd_setmode() {
   enqueue_irq(3, {stat_byte()});
 }
 
-void CdRom::cmd_seekl() {
+void CdRom::cmd_seek(bool logical) {
   saw_seekl_ = true;
   if (!seek_target_valid_) {
     enqueue_irq(5, make_error_response(stat_byte(), 0x10u));
@@ -2332,16 +2342,47 @@ void CdRom::cmd_seekl() {
   cdda_playing_ = false;
   pending_read_start_ = false;
   read_startup_pending_ = false;
+  last_sector_location_valid_ = false;
+  pending_second_ = {}; // an older command's answer would pass for ours
   state_ = State::Seeking;
-  // Real PS1 CD-ROM seek takes 200-900ms depending on the seek distance.
-  // Use ~200ms (6,774,000 cycles at 33.8688 MHz) as a reasonable default.
-  // Games depend on accurate seek timing to avoid reading sectors before the
-  // drive has finished seeking to the correct position.
-  constexpr int kSeekCycles = 6774000;
-  pending_cycles_ = std::max(1, kSeekCycles);
+  // The INT2 follows when the head arrives (finish_seek_command), so a read
+  // after it finds the head in place and starts at once.
+  pending_seek_ = logical ? PendingSeek::Logical : PendingSeek::Physical;
+  pending_cycles_ = seek_target_lba_ == read_lba_
+                        ? std::max(1, read_period_cycles_)
+                        : kSeekCycles;
   seek_error_ = false;
   enqueue_irq(3, {static_cast<u8>(stat_byte() & ~0x40u)});
-  schedule_second_response(33868, 2, {stat_byte()});
+}
+
+void CdRom::finish_seek_command() {
+  const PendingSeek seek = pending_seek_;
+  pending_seek_ = PendingSeek::None;
+  if (seek == PendingSeek::None) {
+    return;
+  }
+  // The drive finds its place by reading the target, so GetlocP and, for a
+  // data sector, GetlocL report it from now on.
+  last_sector_lba_ = read_lba_;
+  if (!subq_.invalid_lbas.count(read_lba_)) {
+    last_valid_subq_lba_ = read_lba_;
+  }
+  if (seek == PendingSeek::Logical &&
+      !is_audio_track(track_for_lba(read_lba_))) {
+    u8 mm = 0;
+    u8 ss = 0;
+    u8 ff = 0;
+    lba_to_msf_bcd(std::max(0, read_lba_ + 150), mm, ss, ff);
+    last_sector_location_ = {mm, ss, ff, 0x02u, 0u, 0u, 0u, 0u};
+    std::vector<u8> raw;
+    if (read_raw_sector_for_lba(read_lba_, raw) && raw.size() >= 20u &&
+        raw[12] == mm && raw[13] == ss && raw[14] == ff) {
+      std::copy_n(raw.begin() + 12, last_sector_location_.size(),
+                  last_sector_location_.begin());
+    }
+    last_sector_location_valid_ = true;
+  }
+  enqueue_irq(2, {stat_byte()}, false);
 }
 
 void CdRom::cmd_getid() {
@@ -2490,6 +2531,7 @@ void CdRom::cmd_stop() {
   const u8 first = stat_byte();
   cdda_playing_ = false;
   state_ = State::Idle;
+  pending_seek_ = PendingSeek::None;
   pending_read_start_ = false;
   read_startup_pending_ = false;
   pending_reads_mode_ = false;
@@ -2517,6 +2559,7 @@ void CdRom::cmd_standby() {
   motor_on_ = true;
   cdda_playing_ = false;
   state_ = State::Idle;
+  pending_seek_ = PendingSeek::None;
   enqueue_irq(3, {stat_byte()});
   schedule_second_response(40000, 2, {stat_byte()});
 }
@@ -2704,8 +2747,10 @@ void CdRom::execute_command(u8 cmd) {
     cmd_gettd();
     break;
   case 0x15:
+    cmd_seek(true);
+    break;
   case 0x16:
-    cmd_seekl();
+    cmd_seek(false);
     break;
   case 0x19:
     cmd_test();
@@ -3134,6 +3179,7 @@ void CdRom::tick(u32 cycles) {
         reading_cycles = std::max(0, step - seek_left);
       } else {
         state_ = State::Idle;
+        finish_seek_command();
       }
     }
   }
