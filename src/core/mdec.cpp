@@ -1213,11 +1213,13 @@ u8 Mdec::encode_component(int value) const {
 }
 
 u16 Mdec::encode_rgb15(int r, int g, int b) const {
-  const u8 rr = encode_component(r);
-  const u8 rg = encode_component(g);
-  const u8 rb = encode_component(b);
+  // Reduced to 5 bits by rounding, not truncation.
+  const auto to5 = [this](int value) {
+    const int rounded = std::min((std::clamp(value, -128, 127) + 4) >> 3, 15);
+    return static_cast<u16>((output_signed_ ? rounded : rounded + 16) & 0x1F);
+  };
   const u16 bit15 = output_set_bit15_ ? 0x8000u : 0u;
-  return static_cast<u16>((rr >> 3) | ((rg >> 3) << 5) | ((rb >> 3) << 10) | bit15);
+  return static_cast<u16>(to5(r) | (to5(g) << 5) | (to5(b) << 10) | bit15);
 }
 
 void Mdec::emit_colored_macroblock(const Block &cr, const Block &cb,
@@ -1308,8 +1310,8 @@ void Mdec::emit_monochrome_macroblock(const Block &y) {
     for (size_t i = 0; i < y.size(); i += 2) {
       const int y0 = g_mdec_debug_disable_luma ? 0 : y[i];
       const int y1 = g_mdec_debug_disable_luma ? 0 : y[i + 1];
-      const u8 lo = static_cast<u8>(encode_component(y0) >> 4);
-      const u8 hi = static_cast<u8>(encode_component(y1) & 0xF0u);
+      const u8 lo = static_cast<u8>(encode_component(std::min(y0 + 8, 127)) >> 4);
+      const u8 hi = static_cast<u8>(encode_component(std::min(y1 + 8, 127)) & 0xF0u);
       push_output_byte(static_cast<u8>(lo | hi));
     }
     return;
