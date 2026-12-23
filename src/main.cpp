@@ -2605,7 +2605,7 @@ static int run_spu_audio_test(const std::string &bios_path, int frames,
     maybe_swap_disc(&*sys, i + 1);
     if (dump_dir != nullptr && ((i + 1) % dump_every) == 0) {
       std::vector<u32> rgba;
-      const DisplaySampleInfo info = sys->gpu().build_display_rgba(rgba, false);
+      const DisplaySampleInfo info = sys->gpu().build_presented_display_rgba(rgba, false);
       char name[32];
       std::snprintf(name, sizeof(name), "frame_%05d.bmp", i + 1);
       grim_write_bmp((std::filesystem::path(dump_dir) / name).string(),
@@ -4280,6 +4280,10 @@ int main(int argc, char *argv[]) {
     if (a == "--gpu-upscale" && (i + 1) < args.size()) {
       g_test_gpu_upscale = std::max(1, std::atoi(args[i + 1].c_str()));
       ++i;
+      continue;
+    }
+    if (a == "--instant-gpu") {
+      g_gpu_draw_time = false;
       continue;
     }
     if (a == "--pgxp") {

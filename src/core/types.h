@@ -121,6 +121,8 @@ inline bool g_experimental_dma_command_sanitizer = false;
 inline bool g_low_spec_mode = false;
 inline bool g_gpu_fast_mode = false;
 inline bool g_gpu_extreme_fast_mode = false;
+// Drawing keeps the GPU busy for as long as on a console. Off: it is instant.
+inline bool g_gpu_draw_time = true;
 // PGXP: sub-pixel GTE vertices + perspective-correct texturing (cosmetic).
 inline bool g_pgxp_enabled = false;
 // Emulated modchip: the CD controller reports any non-audio disc as licensed for the

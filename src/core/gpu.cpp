@@ -1,4 +1,5 @@
 #include "gpu.h"
+#include "gpu_timing.h"
 #include "grim_genome.h"
 #include "system.h"
 #include <algorithm>
@@ -701,6 +702,7 @@ u32 Gpu::gp0_command_length(u8 opcode) {
 void Gpu::reset() {
     vram_.fill(0);
     hw_full_sync_pending_ = true;
+    forget_draw_time();
     if (gp0_buffer_.capacity() < 12) {
         gp0_buffer_.reserve(12);
     }
@@ -1471,6 +1473,7 @@ void Gpu::gp0_fill_rect() {
     } else {
         hw_record_fill(x, y, w, h, gp0_buffer_[0]);
     }
+    take_time(gpu_timing::fill(w, h));
 }
 
 void Gpu::gp0_mono_tri() {
@@ -1485,6 +1488,7 @@ void Gpu::gp0_mono_tri() {
     debug_note_polygon(gp0_command_, v, 3, false, false);
     hw_record_polygon(v, 3, false, false);
     draw_flat_triangle(v[0], v[1], v[2], c);
+    take_polygon_time(v, 3, false, false);
 }
 
 void Gpu::gp0_mono_quad() {
@@ -1498,6 +1502,7 @@ void Gpu::gp0_mono_quad() {
     hw_record_polygon(v, 4, false, false);
     draw_flat_triangle(v[0], v[1], v[2], c);
     draw_flat_triangle(v[1], v[2], v[3], c);
+    take_polygon_time(v, 4, false, false);
 }
 
 void Gpu::set_polygon_texpage(u16 value) {
@@ -1530,6 +1535,7 @@ void Gpu::gp0_textured_tri() {
                        (gp0_command_ & 0x1u) != 0);
     hw_record_polygon(v, 3, true, (gp0_command_ & 0x1u) != 0);
     draw_textured_triangle(v[0], v[1], v[2], c);
+    take_polygon_time(v, 3, true, false);
 }
 
 void Gpu::gp0_textured_quad() {
@@ -1552,6 +1558,7 @@ void Gpu::gp0_textured_quad() {
     hw_record_polygon(v, 4, true, (gp0_command_ & 0x1u) != 0);
     draw_textured_triangle(v[0], v[1], v[2], c);
     draw_textured_triangle(v[1], v[2], v[3], c);
+    take_polygon_time(v, 4, true, false);
 }
 
 void Gpu::gp0_shaded_tri() {
@@ -1563,6 +1570,7 @@ void Gpu::gp0_shaded_tri() {
     debug_note_polygon(gp0_command_, v, 3, false, true);
     hw_record_polygon(v, 3, false, false);
     draw_shaded_triangle(v[0], v[1], v[2]);
+    take_polygon_time(v, 3, false, true);
 }
 
 void Gpu::gp0_shaded_quad() {
@@ -1575,6 +1583,7 @@ void Gpu::gp0_shaded_quad() {
     hw_record_polygon(v, 4, false, false);
     draw_shaded_triangle(v[0], v[1], v[2]);
     draw_shaded_triangle(v[1], v[2], v[3]);
+    take_polygon_time(v, 4, false, true);
 }
 
 void Gpu::gp0_shaded_textured_tri() {
@@ -1592,6 +1601,7 @@ void Gpu::gp0_shaded_textured_tri() {
                        (gp0_command_ & 0x1u) != 0);
     hw_record_polygon(v, 3, true, (gp0_command_ & 0x1u) != 0);
     draw_shaded_textured_triangle(v[0], v[1], v[2]);
+    take_polygon_time(v, 3, true, true);
 }
 
 void Gpu::gp0_shaded_textured_quad() {
@@ -1610,6 +1620,7 @@ void Gpu::gp0_shaded_textured_quad() {
     hw_record_polygon(v, 4, true, (gp0_command_ & 0x1u) != 0);
     draw_shaded_textured_triangle(v[0], v[1], v[2]);
     draw_shaded_textured_triangle(v[1], v[2], v[3]);
+    take_polygon_time(v, 4, true, true);
 }
 
 void Gpu::gp0_mono_line() {
@@ -1750,6 +1761,7 @@ void Gpu::draw_gouraud_line_segment(Vertex a, Color ca, Vertex b, Color cb,
         g += step_g;
         b_c += step_b;
     }
+    take_line_time(a, b);
 }
 
 void Gpu::handle_polyline_word(u32 word) {
@@ -1803,6 +1815,7 @@ void Gpu::gp0_mono_rect() {
     u16 h = static_cast<u16>((gp0_buffer_[2] >> 16) & 0x1FFu);
     hw_record_rect(x, y, w, h, c, false, 0, 0, false);
     draw_rect(x, y, w, h, c);
+    take_rect_time(x, y, w, h, false);
 }
 
 void Gpu::gp0_textured_rect() {
@@ -1902,6 +1915,7 @@ void Gpu::gp0_textured_rect() {
             profile_samples, profile_samples, profile_samples,
             texture.depth, profile_transparent, profile_semi);
     }
+    take_rect_time(x, y, w, h, true);
 }
 
 void Gpu::gp0_mono_rect_1() {
@@ -1911,6 +1925,7 @@ void Gpu::gp0_mono_rect_1() {
     s16 y = origin.y;
     hw_record_rect(x, y, 1, 1, c, false, 0, 0, false);
     draw_rect(x, y, 1, 1, c);
+    take_rect_time(x, y, 1, 1, false);
 }
 
 void Gpu::gp0_mono_rect_8() {
@@ -1920,6 +1935,7 @@ void Gpu::gp0_mono_rect_8() {
     s16 y = origin.y;
     hw_record_rect(x, y, 8, 8, c, false, 0, 0, false);
     draw_rect(x, y, 8, 8, c);
+    take_rect_time(x, y, 8, 8, false);
 }
 
 void Gpu::gp0_mono_rect_16() {
@@ -1929,6 +1945,7 @@ void Gpu::gp0_mono_rect_16() {
     s16 y = origin.y;
     hw_record_rect(x, y, 16, 16, c, false, 0, 0, false);
     draw_rect(x, y, 16, 16, c);
+    take_rect_time(x, y, 16, 16, false);
 }
 
 void Gpu::gp0_draw_mode() {
@@ -2006,6 +2023,9 @@ void Gpu::gp0_image_load() {
         }
     }
     gp0_mode_ = Gp0Mode::VramWrite;
+    // The words themselves take no longer than DMA needs to bring them, but
+    // they have to wait for what is still being drawn.
+    take_time(0);
 }
 
 void Gpu::gp0_image_store() {
@@ -2023,6 +2043,7 @@ void Gpu::gp0_image_store() {
     vram_tx_pos_ = 0;
     vram_tx_total_ = static_cast<u32>(vram_tx_w_) * vram_tx_h_;
     gp0_mode_ = Gp0Mode::VramRead;
+    take_time(0);
 }
 
 void Gpu::gp0_vram_copy() {
@@ -2085,6 +2106,121 @@ void Gpu::gp0_vram_copy() {
     } else {
         hw_record_vram_copy(src_x, src_y, dst_x, dst_y, w, h);
     }
+    take_time(gpu_timing::copy(w, h));
+}
+
+// ── Drawing time ───────────────────────────────────────────────────
+
+u64 Gpu::now() const { return sys_ != nullptr ? sys_->device_cpu_cycle() : 0u; }
+
+void Gpu::take_time(u64 time) {
+    if (!g_gpu_draw_time) {
+        return;
+    }
+    // Interlaced drawing skips the lines of the field on screen.
+    if (display_.interlaced && display_.vres != 0 && !draw_to_display_) {
+        time /= 2u;
+    }
+    queued_until_ = std::max(now(), busy_until_);
+    busy_until_ =
+        queued_until_ + (time + gpu_timing::kCycle / 2u) / gpu_timing::kCycle;
+}
+
+void Gpu::take_polygon_time(const Vertex* v, int count, bool textured,
+                            bool shaded) {
+    using namespace gpu_timing;
+    if (!g_gpu_draw_time) {
+        return;
+    }
+    const Box clip{draw_x_min_, draw_y_min_, draw_x_max_ + 1, draw_y_max_ + 1};
+    const u32 word_shift = texture_word_shift((texpage_ >> 7) & 3u);
+    u64 time = 0;
+    u64 drawn = 0;
+    u64 fetch_time = 0;
+    for (int i = 0; i + 3 <= count; ++i) {
+        const Vertex& a = v[i];
+        const Vertex& b = v[i + 1];
+        const Vertex& c = v[i + 2];
+        time += kTriangleSetup + (textured ? kTexturedSetup : 0u) +
+            (shaded ? kShadedSetup : 0u);
+        const int cross =
+            (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+        if (cross == 0 || exceeds_primitive_limits(a, b, c)) {
+            continue;
+        }
+        const float whole = static_cast<float>(std::abs(cross)) * 0.5f;
+        const Point corners[3] = {
+            {static_cast<float>(a.x), static_cast<float>(a.y)},
+            {static_cast<float>(b.x), static_cast<float>(b.y)},
+            {static_cast<float>(c.x), static_cast<float>(c.y)}};
+        const Coverage seen = visible_part(corners, clip);
+        if (seen.area <= 0.0f) {
+            continue;
+        }
+        if (textured) {
+            const int du = std::max({a.u, b.u, c.u}) - std::min({a.u, b.u, c.u});
+            const int dv = std::max({a.v, b.v, c.v}) - std::min({a.v, b.v, c.v});
+            const int height =
+                std::max({a.y, b.y, c.y}) - std::min({a.y, b.y, c.y});
+            // The triangle covers half of the texture words around it. They are
+            // fetched once if the cache can hold them all, and otherwise again
+            // for every row drawn.
+            const float across = static_cast<float>(du) /
+                static_cast<float>(1u << word_shift);
+            const bool cached = (across + 1.0f) * static_cast<float>(dv + 1) <=
+                static_cast<float>(kCacheWords);
+            const int rows = cached ? std::min(dv + 1, height) : height;
+            const float words = std::min(
+                (across * 0.5f + 1.0f) * static_cast<float>(rows), whole);
+            const float visible = std::min(seen.area / whole, 1.0f);
+            fetch_time += static_cast<u64>(words * visible *
+                                          static_cast<float>(kPolygonFetch));
+        }
+        time += static_cast<u64>(seen.rows * static_cast<float>(kPolygonRow));
+        drawn += static_cast<u64>(seen.area);
+    }
+    take_time(time + pixels(drawn, take_pixel_reads(drawn), textured, fetch_time));
+}
+
+u64 Gpu::take_pixel_reads(u64 drawn) {
+    const u64 blended = blended_pixels_;
+    blended_pixels_ = 0;
+    return check_mask_before_draw_ ? drawn : std::min(blended, drawn);
+}
+
+void Gpu::take_rect_time(int x, int y, int w, int h, bool textured) {
+    using namespace gpu_timing;
+    const int left = std::max<int>(x, draw_x_min_);
+    const int right = std::min<int>(x + w, draw_x_max_ + 1);
+    const int top = std::max<int>(y, draw_y_min_);
+    const int bottom = std::min<int>(y + h, draw_y_max_ + 1);
+    u64 time = kRectSetup;
+    if (left < right && top < bottom) {
+        const u64 columns = static_cast<u64>(right - left);
+        const u64 rows = static_cast<u64>(bottom - top);
+        const u64 drawn = columns * rows;
+        const u32 word_shift = texture_word_shift((texpage_ >> 7) & 3u);
+        const u64 words =
+            textured ? (columns + (1u << word_shift) - 1u) >> word_shift : 0u;
+        time += rows * kRectRow + pixels(drawn, take_pixel_reads(drawn), textured,
+                                         rows * words * kRectFetch);
+    }
+    take_time(time);
+}
+
+void Gpu::take_line_time(const Vertex& a, const Vertex& b) {
+    const u64 length = static_cast<u64>(
+        std::max(std::abs(b.x - a.x), std::abs(b.y - a.y)) + 1);
+    take_time(gpu_timing::kRectSetup +
+              gpu_timing::pixels(length * 2u, take_pixel_reads(length), false, 0u));
+}
+
+u64 Gpu::dma_ready_cycle() const {
+    if (gp0_mode_ == Gp0Mode::VramRead) {
+        return (dma_direction_ & 0x3u) == 3u ? busy_until_ : ~0ull;
+    }
+    // A command that has only arrived in part waits like a whole one.
+    return gp0_buffer_.empty() ? queued_until_ : busy_until_;
 }
 
 // ── GP1 (Display Control) ──────────────────────────────────────────
@@ -2176,6 +2312,7 @@ void Gpu::gp1_reset() {
 }
 
 void Gpu::gp1_reset_command_buffer() {
+    forget_draw_time();
     gp0_fifo_.clear();
     gp0_buffer_.clear();
     gp0_buffer_src_.clear();
@@ -2323,11 +2460,12 @@ u32 Gpu::read_stat() const {
     // bit 26 reflects GPU idle, bit 27 only reflects an active VRAM->CPU read,
     // and bit 28 is the receive side of the GP0/DMA path.
     const bool gpu_idle = (gp0_mode_ == Gp0Mode::Command) &&
-        gp0_fifo_.empty() && gp0_buffer_.empty() && !polyline_active_;
-    const bool vram_read_ready =
-        (gp0_mode_ == Gp0Mode::VramRead) && (vram_tx_pos_ < vram_tx_total_);
-    const bool dma_block_ready =
-        (gp0_mode_ != Gp0Mode::VramRead) || gp0_fifo_.empty();
+        gp0_fifo_.empty() && gp0_buffer_.empty() && !polyline_active_ && !busy();
+    const bool vram_read_ready = (gp0_mode_ == Gp0Mode::VramRead) &&
+        (vram_tx_pos_ < vram_tx_total_) && !busy();
+    const bool dma_block_ready = gp0_mode_ == Gp0Mode::VramRead
+        ? gp0_fifo_.empty()
+        : ready_for_dma();
     u32 dma_req = 0;
     switch (dma_direction_ & 0x3u) {
     case 0:
@@ -2388,14 +2526,12 @@ u32 Gpu::read_stat() const {
 }
 
 bool Gpu::dma_request() const {
-    const bool vram_read_ready =
-        (gp0_mode_ == Gp0Mode::VramRead) && (vram_tx_pos_ < vram_tx_total_);
-    const bool dma_block_ready = (gp0_mode_ != Gp0Mode::VramRead);
+    const bool vram_read_ready = (gp0_mode_ == Gp0Mode::VramRead) &&
+        (vram_tx_pos_ < vram_tx_total_) && !busy();
     switch (dma_direction_ & 0x3u) {
-    case 1:
-        return true;
+    case 1: // while there is room in the queue
     case 2:
-        return dma_block_ready;
+        return ready_for_dma();
     case 3:
         return vram_read_ready;
     default:
@@ -2735,6 +2871,7 @@ void Gpu::set_pixel_clipped(s16 x, s16 y, u16 color, bool semi_transparent) {
     const u16 color15 = static_cast<u16>(color & 0x7FFFu);
     u16 out = static_cast<u16>(color & 0x8000u);
     if (semi_transparent) {
+        ++blended_pixels_;
         const int fr = color15 & 0x1F;
         const int fg = (color15 >> 5) & 0x1F;
         const int fb = (color15 >> 10) & 0x1F;

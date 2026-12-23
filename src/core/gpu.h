@@ -175,6 +175,16 @@ public:
   u32 read_data();
   u32 read_stat() const;
   bool dma_request() const;
+  // Drawing happens at once, but the GPU stays busy for as long as it would
+  // take. Nothing is queued behind the command being drawn: the next DMA block
+  // or list entry may come.
+  bool ready_for_dma() const { return dma_ready_cycle() <= now(); }
+  // When that will be the case, if nothing else is sent until then, or when the
+  // VRAM data it is to fetch is there. Never while the CPU has to read that data
+  // first.
+  u64 dma_ready_cycle() const;
+  // The CPU clock was set to an unrelated value.
+  void forget_draw_time() { busy_until_ = queued_until_ = 0; }
 
   // VRAM access
   const u16 *vram() const { return vram_.data(); }
@@ -224,6 +234,21 @@ private:
   std::array<u16, psx::VRAM_WIDTH * psx::VRAM_HEIGHT> vram_{};
 
   // GP0 command buffer (commands can span multiple words)
+  u64 busy_until_ = 0;   // CPU cycle at which everything sent so far is drawn
+  u64 queued_until_ = 0; // CPU cycle at which the last command starts drawing
+  u64 now() const;
+  bool busy() const { return now() < busy_until_; }
+  // Keeps the GPU busy for `time` (1/1024 CPU cycles) once it gets to this
+  // command.
+  void take_time(u64 time);
+  void take_polygon_time(const Vertex *v, int count, bool textured, bool shaded);
+  void take_rect_time(int x, int y, int w, int h, bool textured);
+  void take_line_time(const Vertex &a, const Vertex &b);
+  // How many of the `drawn` pixels of the current primitive were read first,
+  // to blend with them or to check their mask bit.
+  u64 take_pixel_reads(u64 drawn);
+  u32 blended_pixels_ = 0;
+
   std::deque<u32> gp0_fifo_;
   std::vector<u32> gp0_buffer_;
   // Source RAM address of each gp0_buffer_ word (Pgxp::kNoSource if unknown).

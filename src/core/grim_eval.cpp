@@ -320,7 +320,7 @@ GrimEvalResult run_grim_eval(const GrimEvalConfig &cfg) {
     if (!cfg.dump_frames_dir.empty() && cfg.dump_frames_every > 0 &&
         (i % cfg.dump_frames_every) == 0) {
       std::vector<u32> rgba;
-      const DisplaySampleInfo info = sys->gpu().build_display_rgba(rgba, false);
+      const DisplaySampleInfo info = sys->gpu().build_presented_display_rgba(rgba, false);
       char name[32];
       std::snprintf(name, sizeof(name), "frame_%05u.bmp", i);
       grim_write_bmp((std::filesystem::path(cfg.dump_frames_dir) / name).string(),

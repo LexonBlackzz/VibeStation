@@ -163,7 +163,7 @@ void GrimLiveWatch::on_frame(System &sys) {
   GrimFrameTelemetry f = telemetry_.end_frame(sys, tap_, false);
   tap_.clear();
   // The GUI does not sample the display each frame, so measure it here.
-  const DisplaySampleInfo shown = sys.gpu().build_display_rgba(nullptr);
+  const DisplaySampleInfo shown = sys.gpu().build_presented_display_rgba(nullptr);
   f.fb_hash = shown.hash;
   f.display_enabled = shown.display_enabled;
   f.fb_lit = static_cast<u32>(std::min<u64>(shown.non_black_pixels, 0xFFFFFFFFull));

@@ -1,5 +1,6 @@
 #pragma once
 #include "types.h"
+#include <algorithm>
 #include <array>
 #include <vector>
 
@@ -32,6 +33,16 @@ struct DmaChannel {
 
   SyncMode sync_mode() const {
     return static_cast<SyncMode>((channel_ctrl >> 9) & 0x3);
+  }
+
+  // Bursts can be chopped: the CPU gets the bus for a while after so many words.
+  bool chopped() const {
+    return sync_mode() == SyncMode::Immediate && ((channel_ctrl >> 8) & 1) != 0;
+  }
+  u32 chop_words() const { return 1u << ((channel_ctrl >> 16) & 0x7); }
+  u32 chop_cpu_cycles() const {
+    // dma/chopping: handing over takes 6 cycles, and short DMA windows cap it.
+    return 6u + std::min(1u << ((channel_ctrl >> 20) & 0x7), 32u * chop_words());
   }
 
   u16 block_size() const { return static_cast<u16>(block_ctrl & 0xFFFF); }
@@ -97,6 +108,23 @@ public:
     }
     return false;
   }
+  bool waiting(int channel) const {
+    return channels_[channel].is_active() && channel_enabled(channel);
+  }
+  bool only_waiting(int channel) const {
+    for (int i = 0; i < 7; ++i) {
+      if (waiting(i) != (i == channel)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  // Cycles the transfers so far leave to the CPU before the next one may start.
+  u32 take_idle_cycles() {
+    const u32 cycles = idle_cycles_;
+    idle_cycles_ = 0;
+    return cycles;
+  }
   const TransferDebug &last_debug(int channel) const {
     return last_debug_[channel & 0x7];
   }
@@ -133,13 +161,19 @@ private:
 
   u32 dpcr_ = 0x07654321; // DMA control register (priority/enable)
   u32 dicr_ = 0;          // DMA interrupt register
+  u32 idle_cycles_ = 0;
+  u32 list_entries_ = 0; // walked since the current list was started
 
   void recompute_dicr_master(bool request_irq_on_rise);
   void execute_dma(int channel);
   void dma_block(int channel, u32 max_words = 0xFFFFFFFFu);
-  void dma_linked_list(int channel);
+  // Walks the list for as long as the GPU keeps up. True at its end.
+  bool dma_linked_list(int channel);
   void transfer_complete(int channel);
   bool request_active(int channel) const;
+  // The GPU is asked before every block and list entry, which takes 10 cycles.
+  // The CPU can use the bus for most of them.
+  void charge_gpu_request(bool reading);
   // CPU cycles the bus is held while a channel moves `words`.
   u32 bus_cycles(int channel, u32 words) const;
   u32 slice_words_for_channel(int channel) const;

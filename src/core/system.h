@@ -632,6 +632,18 @@ public:
   void gpu_gp0_dma(u32 val, u32 src_addr);
   u32 gpu_read() { return gpu_.read_data(); }
   bool gpu_dma_request() const { return gpu_.dma_request(); }
+  // Command lists may run a little ahead of the drawing: returning to the CPU
+  // for every small polygon would cost a fifth of the emulation speed.
+  static constexpr u64 kGpuListLeadCycles = 1000;
+  bool gpu_ready_for_list() const {
+    const u64 ready = gpu_.dma_ready_cycle();
+    return ready <= device_cpu_cycle() ||
+           ready - device_cpu_cycle() <= kGpuListLeadCycles;
+  }
+  // One of the Reapers is damaging the running game on purpose.
+  bool corruption_active() const {
+    return grim_ != nullptr || ram_reaper_enabled_ || gpu_reaper_enabled_;
+  }
   u32 cdrom_dma_read() { return cdrom_.dma_read(); }
   u32 cdrom_dma_word_cycles() const;
   bool cdrom_dma_request() const { return cdrom_.dma_request(); }

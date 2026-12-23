@@ -18,6 +18,7 @@ struct Config {
     bool bilinear_filtering = false;
     bool gpu_fast_mode = false;
     bool gpu_extreme_fast_mode = false;
+    bool gpu_draw_time = true;
     bool pgxp_enabled = false;
     bool modchip_enabled = true;
     int gpu_upscale = 0;

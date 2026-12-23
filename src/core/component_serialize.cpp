@@ -9,6 +9,7 @@
 #include "sio.h"
 #include "timer.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstring>
@@ -171,6 +172,8 @@ void DmaController::save_state(std::vector<u8>& buf) const {
   }
   write_val(dpcr_);
   write_val(dicr_);
+  write_val(idle_cycles_);
+  write_val(list_entries_);
 }
 
 void DmaController::restore_state(const u8*& pos, size_t& remaining) {
@@ -185,6 +188,8 @@ void DmaController::restore_state(const u8*& pos, size_t& remaining) {
   }
   read_val(dpcr_);
   read_val(dicr_);
+  read_val(idle_cycles_);
+  read_val(list_entries_);
 }
 
 // ── Sio ─────────────────────────────────────────────────────────────
@@ -919,6 +924,10 @@ void Gpu::save_state(std::vector<u8>& buf) const {
   write_val(vram_tx_total_);
 
   write_val(static_cast<u8>(frame_complete_));
+  // Relative to the CPU clock, which is restored first.
+  const u64 cycle = now();
+  write_val(busy_until_ - std::min(busy_until_, cycle));
+  write_val(queued_until_ - std::min(queued_until_, cycle));
 }
 
 void Gpu::restore_state(const u8*& pos, size_t& remaining) {
@@ -978,6 +987,10 @@ void Gpu::restore_state(const u8*& pos, size_t& remaining) {
   read_val(vram_tx_total_);
 
   { u8 v; read_val(v); frame_complete_ = v != 0; }
+  read_val(busy_until_);
+  read_val(queued_until_);
+  busy_until_ += now();
+  queued_until_ += now();
 }
 
 // ── Cpu ─────────────────────────────────────────────────────────────

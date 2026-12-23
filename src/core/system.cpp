@@ -552,6 +552,11 @@ void System::service_dma() {
     sync_cdrom(now);
     sync_mdec(now);
     dma_service_cycle_ = kNoDeadline;
+    if (const u32 idle = dma_.take_idle_cycles(); idle != 0) {
+        // A register write has just moved the first part.
+        dma_service_cycle_ = now + idle;
+        return;
+    }
     dma_.tick();
     const u64 after = cpu_.cycle_count();
     if (after > now) {
@@ -560,8 +565,16 @@ void System::service_dma() {
         // time so their request line can drop between blocks).
         frame_cycles_ += after - now;
         if (dma_.has_waiting_channel()) {
-            dma_service_cycle_ = after + kDmaSliceGapCycles;
+            const u32 idle = dma_.take_idle_cycles();
+            dma_service_cycle_ = after + (idle != 0 ? idle : kDmaSliceGapCycles);
+            if (dma_.only_waiting(2)) {
+                // Nothing can happen before the GPU wants more.
+                dma_service_cycle_ =
+                    std::max(dma_service_cycle_, gpu_.dma_ready_cycle());
+            }
         }
+    } else if (dma_.waiting(2) && gpu_.dma_ready_cycle() > now) {
+        dma_service_cycle_ = gpu_.dma_ready_cycle();
     }
 }
 
@@ -616,6 +629,7 @@ void System::rebase_scheduler_clock() {
     spu_.mark_synced_to_cpu(cycle);
     frame_edge_cycle_ = cycle;
     dma_service_cycle_ = kNoDeadline;
+    gpu_.forget_draw_time();
 }
 
 void System::note_dma_request(u64 cycle) {
@@ -2206,7 +2220,7 @@ void System::run_frame(bool sample_display_diag, bool skip_spu_for_turbo) {
     }
 
     if (sample_display_diag) {
-        const DisplaySampleInfo display_sample = gpu_.build_display_rgba(nullptr);
+        const DisplaySampleInfo display_sample = gpu_.build_presented_display_rgba(nullptr);
         update_display_diag(display_sample);
     }
 
@@ -2976,11 +2990,16 @@ struct System::IoScope {
             notify = write;
         } else if (io >= 0xC00 && io < 0x1000) {
             notify = write;
-        } else if (write && io >= 0x814 && io < 0x818 &&
-                   sys.timers_.uses_dot_clock()) {
-            // GP1 can change the resolution, and with it timer 0's rate.
-            sys.sync_timers(sys.device_cpu_cycle());
+        } else if (write && io >= 0x814 && io < 0x818) {
+            // GP1 can change the resolution, and with it timer 0's rate, or let
+            // a waiting transfer start.
+            if (sys.timers_.uses_dot_clock()) {
+                sys.sync_timers(sys.device_cpu_cycle());
+            }
             notify = true;
+        } else if (!write && io >= 0x810 && io < 0x814) {
+            // Reading the last word of a VRAM area lets the next command in.
+            notify = sys.dma_.waiting(2);
         }
     }
     ~IoScope() {

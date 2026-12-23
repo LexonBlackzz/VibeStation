@@ -172,6 +172,12 @@ void App::panel_settings() {
                 ImGui::TextColored(
                     ImVec4(0.7f, 0.7f, 0.5f, 1.0f),
                     "More unstable than Fast Mode and may heavily reduce shading, transparency, and presentation quality.");
+                if (ImGui::Checkbox("Console Drawing Speed", &g_gpu_draw_time)) {
+                    save_persistent_config();
+                }
+                ImGui::TextColored(
+                    ImVec4(0.7f, 0.7f, 0.7f, 1.0f),
+                    "The GPU takes as long as a real one. Off: drawing is instant, without the console's slowdowns.");
                 if (ImGui::Checkbox("PGXP", &g_pgxp_enabled)) {
                     save_persistent_config();
                 }

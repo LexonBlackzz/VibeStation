@@ -6,6 +6,17 @@
 
 namespace {
 constexpr u32 kStreamingDmaSliceWords = 96u;
+// Fitted to ps1-tests' dma/chopping (10 cycles a block), gpu/bandwidth (reads
+// take 7 more) and dma/chain-looping (the CPU keeps 63% of the time).
+constexpr u32 kGpuRequestBusCycles = 3u;
+constexpr u32 kGpuWriteIdleCycles = 7u;
+constexpr u32 kGpuReadIdleCycles = 15u;
+// Enough to be worth returning to the CPU for. An ordering table has thousands
+// of empty entries, so lists get more.
+constexpr u32 kIdleCyclesPerSlice = 112u;
+constexpr u32 kListIdleCyclesPerSlice = System::kGpuListLeadCycles;
+// More entries than RAM can sensibly hold: a corrupted list that never ends.
+constexpr u32 kEndlessListEntries = 0x20000u;
 constexpr u32 kDicrWriteMask = 0x00FF803Fu;
 constexpr u32 kDicrResetMask = 0x7F000000u;
 
@@ -139,6 +150,8 @@ void DmaController::reset() {
   moved_words_.fill(0);
   dpcr_ = 0x07654321;
   dicr_ = 0;
+  idle_cycles_ = 0;
+  list_entries_ = 0;
 }
 
 const DmaController::TransferDebug *DmaController::transfer_debug(u32 id) const {
@@ -247,6 +260,10 @@ void DmaController::write(u32 offset, u32 value) {
         value = otc_control(value);
       }
       ch.channel_ctrl = value;
+      if (channel == 2) {
+        idle_cycles_ = 0;
+        list_entries_ = 0;
+      }
       register_write_debug_[channel].chcr_pc =
           sys_ ? sys_->cpu().pc() : 0u;
       register_write_debug_[channel].chcr_cycle =
@@ -356,9 +373,12 @@ void DmaController::execute_dma(int channel) {
 
   switch (ch.sync_mode()) {
   case DmaChannel::SyncMode::Immediate:
-    dma_block(channel, slice_words_for_channel(channel));
+    dma_block(channel, ch.chopped() ? ch.chop_words()
+                                    : slice_words_for_channel(channel));
     if (ch.block_words_remaining == 0) {
       transfer_complete(channel);
+    } else if (ch.chopped()) {
+      idle_cycles_ += ch.chop_cpu_cycles();
     }
     break;
   case DmaChannel::SyncMode::Block:
@@ -379,8 +399,14 @@ void DmaController::execute_dma(int channel) {
         break;
       }
 
+      if (channel == 2) {
+        charge_gpu_request(!ch.from_ram());
+      }
       if (ch.raw_block_count() == 0u && ch.block_words_remaining == 0u) {
         completed_request_transfer = true;
+        break;
+      }
+      if (idle_cycles_ >= kIdleCyclesPerSlice) {
         break;
       }
 
@@ -403,16 +429,27 @@ void DmaController::execute_dma(int channel) {
     break;
   }
   case DmaChannel::SyncMode::LinkedList:
-    dma_linked_list(channel);
-    transfer_complete(channel);
+    if (dma_linked_list(channel)) {
+      transfer_complete(channel);
+    }
     break;
   }
+}
+
+void DmaController::charge_gpu_request(bool reading) {
+  sys_->add_cpu_cycle_penalty(kGpuRequestBusCycles);
+  idle_cycles_ += reading ? kGpuReadIdleCycles : kGpuWriteIdleCycles;
 }
 
 u32 DmaController::bus_cycles(int channel, u32 words) const {
   // RAM delivers a word per cycle and needs one more to open each 16-word row.
   const u32 ram_cycles = words + (words + 15u) / 16u;
   switch (channel) {
+  case 2:
+    if (channels_[channel].sync_mode() != DmaChannel::SyncMode::Immediate) {
+      return (words * 147u + 64u) / 128u; // 1.15 a word in dma/chopping
+    }
+    return words + words / 16u;
   case 3:
     return std::max(ram_cycles, words * sys_->cdrom_dma_word_cycles());
   case 4:
@@ -808,72 +845,52 @@ void DmaController::dma_block(int channel, u32 max_words) {
   }
 }
 
-void DmaController::dma_linked_list(int channel) {
+bool DmaController::dma_linked_list(int channel) {
   // Only GPU (channel 2) uses linked list mode
   if (channel != 2) {
     LOG_WARN("DMA: Linked list mode on non-GPU channel %d", channel);
-    return;
+    return true;
   }
 
-  u32 addr = channels_[channel].base_addr & 0x001FFFFC;
-  u32 safety = 0;
+  DmaChannel &ch = channels_[channel];
   u32 transferred_words = 0;
-  // RAM cannot change during this atomic transfer, so a node visited twice means the list
-  // never ends. Brent's cycle detection stops it at once instead of replaying the loop a
-  // million times (minutes of host time for a corrupted list). Real lists never revisit.
-  u32 tortoise = addr;
-  u32 power = 1, steps = 0;
-  bool cycle = false;
-
-  while (safety < 0x100000) {
+  bool finished = false;
+  // The next entry is fetched as soon as nothing is queued behind the command
+  // being drawn, so the list is walked at the pace of the drawing.
+  while (!finished && idle_cycles_ < kListIdleCyclesPerSlice &&
+         sys_->gpu_ready_for_list()) {
+    u32 addr = ch.base_addr & 0x001FFFFC;
     sys_->debug_begin_dma_bus_access(static_cast<u8>(channel));
-    u32 header = sys_->read32(addr);
+    const u32 header = sys_->read32(addr);
     sys_->debug_end_dma_bus_access();
-    u32 word_count = header >> 24;
-    const u32 packet_addr = addr;
-    const u32 next_addr = header & 0x00FFFFFFu;
-    transferred_words += 1;
-
+    const u32 word_count = header >> 24;
     if (boot_mapper_ != nullptr) {
-      boot_mapper_->note_dma(channel, true, packet_addr, 4, word_count + 1u,
+      boot_mapper_->note_dma(channel, true, addr, 4, word_count + 1u,
                              sys_->cpu().cycle_count());
     }
-    // Send words to GP0
     for (u32 i = 0; i < word_count; i++) {
       addr = (addr + 4) & 0x001FFFFC;
       sys_->debug_begin_dma_bus_access(static_cast<u8>(channel));
-      u32 command = sys_->read32(addr);
+      const u32 command = sys_->read32(addr);
       sys_->debug_end_dma_bus_access();
       sys_->gpu_gp0_dma(command, addr);
-      transferred_words += 1;
     }
+    transferred_words += word_count + 1u;
+    charge_gpu_request(false);
 
-    // Follow link to next node
-    if (header & 0x00800000) {
-      break; // End-of-list marker
+    ch.base_addr = header & 0x00FFFFFFu;
+    finished = (header & 0x00800000u) != 0u;
+    // A list that points back at itself runs for ever, as on a console. Only
+    // the Reapers get out of it, or every other corruption would end there.
+    if (++list_entries_ >= kEndlessListEntries && sys_->corruption_active()) {
+      LOG_ERROR("DMA: Linked list loop detected!");
+      finished = true;
     }
-
-    addr = header & 0x001FFFFC;
-    safety++;
-    if (addr == tortoise) {
-      cycle = true;
-      break;
-    }
-    if (++steps == power) {
-      tortoise = addr;
-      power <<= 1;
-      steps = 0;
-    }
-  }
-
-  if (cycle || safety >= 0x100000) {
-    LOG_ERROR("DMA: Linked list loop detected!");
   }
 
   moved_words_[channel] += transferred_words;
-  if (sys_ != nullptr) {
-    sys_->add_cpu_cycle_penalty(bus_cycles(channel, transferred_words));
-  }
+  sys_->add_cpu_cycle_penalty(bus_cycles(channel, transferred_words));
+  return finished;
 }
 
 void DmaController::transfer_complete(int channel) {
@@ -944,7 +961,7 @@ bool DmaController::request_active(int channel) const {
     }
   }
   if (ch.sync_mode() == DmaChannel::SyncMode::LinkedList) {
-    return true;
+    return channel != 2 || sys_->gpu_ready_for_list();
   }
 
   switch (channel) {

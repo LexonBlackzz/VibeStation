@@ -2109,6 +2109,7 @@ void App::save_persistent_config() const {
     // Sync from globals that UI panels write to directly
     out.gpu_fast_mode = g_gpu_fast_mode;
     out.gpu_extreme_fast_mode = g_gpu_extreme_fast_mode;
+    out.gpu_draw_time = g_gpu_draw_time;
     out.pgxp_enabled = g_pgxp_enabled;
     out.modchip_enabled = g_modchip_enabled;
     out.gpu_upscale = g_gpu_upscale;

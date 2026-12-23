@@ -621,7 +621,7 @@ void App::panel_definitive_settings() {
 
     case 1: { // Video
         draw_settings_section(
-            draw, layout, left_x, content_y, column_w, 396.0f, "DISPLAY");
+            draw, layout, left_x, content_y, column_w, 432.0f, "DISPLAY");
 
         const char* resolution_modes[] = {
             "320x240", "640x480", "1024x768"
@@ -689,7 +689,8 @@ void App::panel_definitive_settings() {
             "Upscaled only: smooths 3D textures (bilinear); 2D sprites stay sharp.");
 
         draw_settings_section(
-            draw, layout, right_x, content_y, column_w, 398.0f, "GPU");
+            draw, layout, right_x, content_y, column_w, 432.0f, "GPU");
+        constexpr float gpu_step = 64.0f; // six rows
 
         if (definitive_settings_switch(
             draw, layout, "video_fast_gpu", "Fast Mode",
@@ -705,23 +706,32 @@ void App::panel_definitive_settings() {
 
         if (definitive_settings_switch(
             draw, layout, "video_extreme_gpu", "Extreme Fast Mode",
-            right_x + 1.0f, content_y + 43.0f + row_step,
+            right_x + 1.0f, content_y + 43.0f + gpu_step,
             column_w - 2.0f, g_gpu_extreme_fast_mode)) {
             if (g_gpu_extreme_fast_mode) {
                 g_gpu_fast_mode = true;
             }
             save_persistent_config();
         }
-        note(right_x + 1.0f, content_y + 43.0f + row_step,
+        note(right_x + 1.0f, content_y + 43.0f + gpu_step,
             "Trades more shading and transparency accuracy for additional speed.");
 
         if (definitive_settings_switch(
+            draw, layout, "video_draw_time", "Console Drawing Speed",
+            right_x + 1.0f, content_y + 43.0f + gpu_step * 2.0f,
+            column_w - 2.0f, g_gpu_draw_time)) {
+            save_persistent_config();
+        }
+        note(right_x + 1.0f, content_y + 43.0f + gpu_step * 2.0f,
+            "The GPU takes as long as a real one. Off: instant, no slowdowns.");
+
+        if (definitive_settings_switch(
             draw, layout, "video_pgxp", "PGXP",
-            right_x + 1.0f, content_y + 43.0f + row_step * 2.0f,
+            right_x + 1.0f, content_y + 43.0f + gpu_step * 3.0f,
             column_w - 2.0f, g_pgxp_enabled)) {
             save_persistent_config();
         }
-        note(right_x + 1.0f, content_y + 43.0f + row_step * 2.0f,
+        note(right_x + 1.0f, content_y + 43.0f + gpu_step * 3.0f,
             "Perspective-correct textures from sub-pixel 3D vertices; reduces warping.");
 
         static const int kUpscaleValues[] = {0, 2, 3, 4, 6, 8};
@@ -737,22 +747,22 @@ void App::panel_definitive_settings() {
         }
         if (definitive_settings_combo(
             draw, layout, "video_upscale", "Internal Resolution",
-            right_x + 1.0f, content_y + 43.0f + row_step * 3.0f,
+            right_x + 1.0f, content_y + 43.0f + gpu_step * 4.0f,
             column_w - 2.0f, upscale_index, upscale_names,
             IM_ARRAYSIZE(upscale_names))) {
             g_gpu_upscale = kUpscaleValues[std::clamp(upscale_index, 0, 5)];
             save_persistent_config();
         }
-        note(right_x + 1.0f, content_y + 43.0f + row_step * 3.0f,
+        note(right_x + 1.0f, content_y + 43.0f + gpu_step * 4.0f,
             "Renders 3D at a higher resolution on the graphics card; FMVs stay native.");
 
         if (definitive_settings_switch(
             draw, layout, "video_widescreen", "Widescreen Hack",
-            right_x + 1.0f, content_y + 43.0f + row_step * 4.0f,
+            right_x + 1.0f, content_y + 43.0f + gpu_step * 5.0f,
             column_w - 2.0f, g_gpu_widescreen)) {
             save_persistent_config();
         }
-        note(right_x + 1.0f, content_y + 43.0f + row_step * 4.0f,
+        note(right_x + 1.0f, content_y + 43.0f + gpu_step * 5.0f,
             "Widens the 3D view to 16:9; 2D elements are stretched.");
         break;
     }

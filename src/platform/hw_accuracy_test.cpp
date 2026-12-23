@@ -931,6 +931,293 @@ void test_dma_spu_runs_while_sound_is_skipped() {
          format("normal=%d skipped=%d", done[0], done[1]));
 }
 
+// ── GPU drawing time ───────────────────────────────────────────────────
+
+constexpr u32 kGpuStat = 0x1F801814u;
+constexpr u32 kGpuDma = 0x1F8010A0u;
+
+// GPUSTAT bits 28..25: ready for a DMA block, VRAM read ready, ready for a
+// command, DMA request.
+u32 gpu_ready_bits(System &sys) { return (sys.read32(kGpuStat) >> 25) & 0xFu; }
+
+// ps1-tests' gpu/gpustat: the four bits before, while and after drawing.
+void test_gpu_status_while_drawing() {
+  struct Case {
+    const char *name;
+    u32 direction;
+    u32 control; // DMA channel control, 0 = the CPU writes the rectangle
+    u32 before, during, after;
+  };
+  constexpr Case kCases[] = {
+      {"cpu", 0u, 0u, 0b1010u, 0b1000u, 0b1010u},
+      {"list", 2u, 0x01000401u, 0b1011u, 0b0000u, 0b1011u},
+      {"blocks_fifo", 1u, 0x01000201u, 0b1011u, 0b0001u, 0b1011u},
+      {"blocks", 2u, 0x01000201u, 0b1011u, 0b0000u, 0b1011u},
+  };
+  for (const Case &test : kCases) {
+    auto sys = make_system();
+    gpu_open_drawing_area(*sys, false);
+    run_devices(*sys, 1000u);
+    const bool list = test.control == 0x01000401u;
+    const u32 words[] = {list ? 0x03001010u : 0u, 0x60008000u, gpu_xy(128, 0),
+                         gpu_xy(128, 128),        list ? 0x03FFFFFFu : 0u,
+                         0x60800000u, gpu_xy(256, 0), gpu_xy(128, 128)};
+    for (u32 i = 0; i < 8u; ++i) {
+      sys->write32(0x1000u + i * 4u, words[i]);
+    }
+    sys->write32(0x1F8010F0u, 0x00000800u);
+    sys->write32(kGp1, 0x04000000u | test.direction);
+    const u32 before = gpu_ready_bits(*sys);
+    if (test.control == 0u) {
+      gp0(*sys, {0x60000080u, gpu_xy(0, 0), gpu_xy(128, 128)});
+    } else {
+      sys->write32(kGpuDma, 0x1000u);
+      sys->write32(kGpuDma + 4u, 0x00080001u);
+      sys->write32(kGpuDma + 8u, test.control);
+      run_devices(*sys, 200u);
+    }
+    const u32 during = gpu_ready_bits(*sys);
+    run_devices(*sys, 100000u);
+    const u32 after = gpu_ready_bits(*sys);
+    report((std::string("gpu_status_while_drawing_") + test.name).c_str(),
+           before == test.before && during == test.during &&
+               after == test.after,
+           format("%X %X %X console=%X %X %X", before, during, after,
+                  test.before, test.during, test.after));
+  }
+}
+
+// ps1-tests' gpu/bandwidth. The log counts scanlines for 400 full-screen
+// primitives; here are the CPU cycles of one. The program itself needs up to
+// 500 of them.
+void test_gpu_draw_time_console_log() {
+  struct Case {
+    const char *name;
+    std::vector<u32> words;
+    u32 console;
+  };
+  const u32 size = gpu_xy(320, 240);
+  const auto quad = [](u32 command, int x) {
+    return std::vector<u32>{command, gpu_xy(x, 0), gpu_xy(x + 320, 0),
+                            gpu_xy(x, 240), gpu_xy(x + 320, 240)};
+  };
+  const auto textured_quad = [](u32 command) {
+    return std::vector<u32>{command,           gpu_xy(0, 0),
+                            0x40300000u,       gpu_xy(320, 0),
+                            0x011800FFu,       gpu_xy(0, 240),
+                            0x0000FF00u,       gpu_xy(320, 240),
+                            0x0000FFFFu};
+  };
+  const Case kCases[] = {
+      {"copy", {0x80000000u, 0u, gpu_xy(320, 0), size}, 103886u},
+      {"fill", {0x02123456u, 0u, size}, 6602u},
+      {"rect", {0x60123456u, 0u, size}, 41284u},
+      {"rect_semi", {0x62123456u, 0u, size}, 62200u},
+      {"rect_textured", {0x64808080u, 0u, 0x40300000u, size}, 82200u},
+      {"quad", quad(0x28123456u, 0), 41957u},
+      {"quad_semi", quad(0x2A123456u, 0), 63250u},
+      {"quad_textured", textured_quad(0x2D808080u), 216860u},
+      {"quad_quarter_off", quad(0x28123456u, -80), 31738u},
+      {"quad_half_off", quad(0x28123456u, -160), 21546u},
+  };
+  for (const Case &test : kCases) {
+    auto sys = make_system();
+    gpu_open_drawing_area(*sys, false);
+    run_cycles(*sys, 1000u);
+    const u64 start = sys->cpu().cycle_count();
+    for (const u32 word : test.words) {
+      sys->write32(kGp0, word);
+    }
+    while ((gpu_ready_bits(*sys) & 2u) == 0u &&
+           sys->cpu().cycle_count() - start < 1000000u) {
+      run_cycles(*sys, 8u);
+    }
+    const double cycles =
+        static_cast<double>(sys->cpu().cycle_count() - start);
+    report((std::string("gpu_draw_time_") + test.name).c_str(),
+           cycles >= test.console * 0.97 - 500.0 &&
+               cycles <= test.console * 1.02,
+           format("cycles=%.0f console=%u", cycles, test.console));
+  }
+}
+
+// Whatever a primitive looks like, it cannot keep the GPU busy for longer than
+// a full-screen one. (R4 froze on a flat triangle that was charged for ever.)
+void test_gpu_draw_time_is_bounded() {
+  auto sys = make_system();
+  u32 seed = 0x1234567u;
+  const auto random = [&seed](int limit) {
+    seed = seed * 1664525u + 1013904223u;
+    return static_cast<int>((seed >> 8) % static_cast<u32>(limit));
+  };
+  u64 longest = 0;
+  u32 culprit = 0;
+  gpu_open_drawing_area(*sys, false);
+  for (int i = 0; i < 30000; ++i) {
+    const int left = random(300);
+    const int top = random(200);
+    gp0(*sys, {0xE3000000u | static_cast<u32>(left | (top << 10)),
+               0xE4000000u | static_cast<u32>((left + random(320)) |
+                                              ((top + random(240)) << 10))});
+    // Many corners on one line, with fractions for the clipping to trip over.
+    const int ax = random(700) - 200, ay = random(500) - 150;
+    const int dx = random(200) - 100, dy = random(200) - 100;
+    const int far = random(5) - 2;
+    const int off = random(3) == 0 ? random(100) - 50 : 0;
+    const u32 command = 0x24000000u | (random(2) ? 0x10000000u : 0u) |
+                        (random(2) ? 0x02000000u : 0u) | 0x808080u;
+    std::vector<u32> words;
+    const u32 corners[3] = {gpu_xy(ax, ay), gpu_xy(ax + dx, ay + dy),
+                            gpu_xy(ax + dx * far + off, ay + dy * far)};
+    for (int corner = 0; corner < 3; ++corner) {
+      if (corner == 0 || (command & 0x10000000u) != 0u) {
+        words.push_back(corner == 0 ? command : 0x808080u);
+      }
+      words.push_back(corners[corner]);
+      words.push_back(static_cast<u32>(random(256) | (random(256) << 8)) |
+                      (corner == 1 ? static_cast<u32>(random(3)) << 23 : 0u));
+    }
+    const u64 start = sys->cpu().cycle_count();
+    for (const u32 word : words) {
+      sys->write32(kGp0, word);
+    }
+    // A second command makes the queue wait for the first.
+    sys->write32(kGp0, 0xA0000000u);
+    sys->write32(kGp0, 0u);
+    sys->write32(kGp0, gpu_xy(1, 1));
+    const u64 ready = sys->gpu().dma_ready_cycle();
+    const u64 busy = ready > start ? ready - start : 0u;
+    sys->write32(kGp0, 0u);
+    if (busy > longest) {
+      longest = busy;
+      culprit = static_cast<u32>(i);
+    }
+    run_cycles(*sys, std::min<u64>(busy, 1000000u) + 1u);
+  }
+  report("gpu_draw_time_is_bounded", longest < 400000u,
+         format("longest=%llu at %u", static_cast<unsigned long long>(longest),
+                culprit));
+}
+
+// ps1-tests' dma/chopping and gpu/bandwidth: every block of a VRAM transfer
+// costs about 10 cycles on top of its words, and reading takes longer.
+void test_gpu_dma_transfer_time() {
+  struct Case {
+    const char *name;
+    u32 command, words, block, console;
+  };
+  constexpr Case kCases[] = {
+      {"write_1", 0xA0000000u, 2048u, 1u, 22819u},
+      {"write_4", 0xA0000000u, 2048u, 4u, 7309u},
+      {"write_16", 0xA0000000u, 2048u, 16u, 3607u},
+      {"write_64", 0xA0000000u, 2048u, 64u, 2662u},
+      {"write_screen", 0xA0000000u, 38400u, 16u, 66218u},
+      {"read_screen", 0xC0000000u, 38400u, 16u, 85630u},
+  };
+  for (const Case &test : kCases) {
+    auto sys = make_system();
+    const bool read = test.command == 0xC0000000u;
+    gp0(*sys, {test.command, 0u,
+               test.words == 2048u ? gpu_xy(64, 64) : gpu_xy(320, 240)});
+    sys->write32(kGp1, read ? 0x04000003u : 0x04000002u);
+    run_cycles(*sys, 1000u);
+    sys->write32(0x1F8010F0u, 0x00000800u);
+    sys->write32(kGpuDma, 0x10000u);
+    sys->write32(kGpuDma + 4u,
+                 ((test.words / test.block) << 16) | test.block);
+    const u64 start = sys->cpu().cycle_count();
+    sys->write32(kGpuDma + 8u, read ? 0x01000200u : 0x01000201u);
+    while ((sys->read32(kGpuDma + 8u) & 0x01000000u) != 0u &&
+           sys->cpu().cycle_count() - start < 1000000u) {
+      run_devices(*sys, 16u);
+    }
+    const double cycles =
+        static_cast<double>(sys->cpu().cycle_count() - start);
+    report((std::string("gpu_dma_time_") + test.name).c_str(),
+           std::abs(cycles / test.console - 1.0) < 0.08,
+           format("cycles=%.0f console=%u", cycles, test.console));
+  }
+}
+
+// ps1-tests' dma/chopping: a burst of 2048 words that lets the CPU in for
+// `cpu` cycles after every `dma` words, both given as powers of two.
+void test_dma_chopping() {
+  struct Case {
+    u32 dma, cpu, console;
+  };
+  constexpr Case kCases[] = {{0u, 0u, 16693u}, {0u, 7u, 80007u},
+                             {2u, 1u, 6287u},  {2u, 6u, 37956u},
+                             {4u, 0u, 3103u},  {4u, 5u, 7031u},
+                             {7u, 1u, 2338u},  {7u, 7u, 4184u}};
+  bool pass = true;
+  std::string detail;
+  for (const Case &test : kCases) {
+    auto sys = make_system();
+    gp0(*sys, {0xA0000000u, 0u, gpu_xy(64, 64)});
+    sys->write32(kGp1, 0x04000002u);
+    sys->write32(0x1F8010F0u, 0x00000800u);
+    sys->write32(kGpuDma, 0x10000u);
+    sys->write32(kGpuDma + 4u, 2048u);
+    const u64 start = sys->cpu().cycle_count();
+    sys->write32(kGpuDma + 8u,
+                 0x11000101u | (test.dma << 16) | (test.cpu << 20));
+    while ((sys->read32(kGpuDma + 8u) & 0x01000000u) != 0u &&
+           sys->cpu().cycle_count() - start < 1000000u) {
+      sys->add_cpu_cycle_penalty(1u);
+      sys->service_device_events(sys->cpu().cycle_count());
+    }
+    const double cycles =
+        static_cast<double>(sys->cpu().cycle_count() - start);
+    pass = pass && std::abs(cycles / test.console - 1.0) < 0.05;
+    detail += format("%.0f/%u ", cycles, test.console);
+  }
+  report("dma_chopping_lets_the_cpu_in", pass, detail);
+}
+
+// ps1-tests' dma/chain-looping: a list that points at itself never finishes,
+// and the CPU gets 63% of the time while it runs.
+void test_gpu_endless_list() {
+  auto sys = make_system();
+  sys->write32(kGp1, 0x04000002u);
+  sys->write32(0x1F8010F0u, 0x00000800u);
+  sys->write32(0x1F8010F4u, 0x00840000u);
+  const auto start_list = [&]() {
+    sys->write32(kGpuDma, 0x1000u);
+    sys->write32(kGpuDma + 8u, 0x01000401u);
+  };
+  sys->write32(0x1000u, 0x00001004u);
+  sys->write32(0x1004u, 0x00FFFFFFu);
+  start_list();
+  run_devices(*sys, 1000u);
+  const u32 control = sys->read32(kGpuDma + 8u);
+  const u32 address = sys->read32(kGpuDma);
+  const u32 flags = sys->read32(0x1F8010F4u);
+  report("gpu_list_ends_at_the_end_code",
+         (control & 0x01000000u) == 0u && address == 0x00FFFFFFu &&
+             (flags & 0x04000000u) != 0u,
+         format("chcr=%08X madr=%08X dicr=%08X", control, address, flags));
+
+  sys->write32(0x1F8010F4u, 0x04840000u);
+  sys->write32(0x1000u, 0x00001000u);
+  start_list();
+  const u64 start = sys->cpu().cycle_count();
+  u64 cpu = 0;
+  while (sys->cpu().cycle_count() - start < 100000u) {
+    sys->add_cpu_cycle_penalty(8u);
+    cpu += 8u;
+    sys->service_device_events(sys->cpu().cycle_count());
+  }
+  const bool running = (sys->read32(kGpuDma + 8u) & 0x01000000u) != 0u;
+  const bool irq = (sys->read32(0x1F8010F4u) & 0x04000000u) != 0u;
+  const double share = static_cast<double>(cpu) /
+                       static_cast<double>(sys->cpu().cycle_count() - start);
+  sys->write32(kGpuDma + 8u, 0u);
+  report("gpu_endless_list_shares_the_bus",
+         running && !irq && std::abs(share - 0.626) < 0.04,
+         format("running=%d irq=%d cpu share=%.3f console=0.626", running, irq,
+                share));
+}
+
 // ── CPU and bus timing ─────────────────────────────────────────────────
 
 // Runs `program` at 0x80010000 and returns the cycles its first
@@ -1152,6 +1439,12 @@ int run_hw_accuracy_tests() {
   test_dma_spu_blocks_are_paced();
   test_dma_spu_bus_time();
   test_dma_spu_runs_while_sound_is_skipped();
+  test_gpu_status_while_drawing();
+  test_gpu_draw_time_console_log();
+  test_gpu_draw_time_is_bounded();
+  test_gpu_dma_transfer_time();
+  test_dma_chopping();
+  test_gpu_endless_list();
   std::printf("HW_TEST_SUMMARY checks=%d failures=%d\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 2;
 }
