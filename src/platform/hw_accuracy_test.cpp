@@ -695,6 +695,36 @@ void test_gpu_status_and_draw_mode() {
          (polygon & 0x87FFu) == 0x87FFu, format("stat=%08X", polygon));
 }
 
+void test_dma_otc_control_bits() {
+  auto sys = make_system();
+  constexpr u32 kControl = 0x1F8010E8u;
+  sys->write32(0x1F8010F0u, 0x07654321u); // channel 6 stays off
+  sys->write32(kControl, 0xFFFFFFFFu);
+  const u32 all = sys->read32(kControl);
+  sys->write32(kControl, 0u);
+  const u32 none = sys->read32(kControl);
+  report("dma_otc_control_has_three_writable_bits",
+         all == 0x51000002u && none == 0x00000002u,
+         format("all=%08X none=%08X", all, none));
+
+  // Whatever sync mode is asked for, channel 6 clears the table backwards.
+  sys->write32(0x1F8010F0u, 0x0F654321u);
+  bool ok = true;
+  for (u32 mode = 0; mode < 4; ++mode) {
+    for (u32 i = 0; i < 4; ++i) {
+      sys->write32(0x1000u + i * 4u, 0x11111111u * (i + 1u));
+    }
+    sys->write32(0x1F8010E0u, 0x100Cu);
+    sys->write32(0x1F8010E4u, 4u);
+    sys->write32(kControl, 0x11000002u | (mode << 9));
+    run_cycles(*sys, 1000);
+    ok = ok && sys->read32(0x100Cu) == 0x1008u &&
+         sys->read32(0x1008u) == 0x1004u && sys->read32(0x1004u) == 0x1000u &&
+         sys->read32(0x1000u) == 0x00FFFFFFu;
+  }
+  report("dma_otc_ignores_sync_mode", ok);
+}
+
 } // namespace
 
 int run_hw_accuracy_tests() {
@@ -711,6 +741,7 @@ int run_hw_accuracy_tests() {
   test_gpu_sprites_are_not_dithered();
   test_gpu_overlapping_copy_console_capture();
   test_gpu_status_and_draw_mode();
+  test_dma_otc_control_bits();
   std::printf("HW_TEST_SUMMARY checks=%d failures=%d\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 2;
 }

@@ -13,6 +13,10 @@ bool is_streaming_dma_channel(int channel) {
   return channel == 0 || channel == 1;
 }
 
+// Channel 6 only stores its start, trigger and bit 30 flags. The step is fixed
+// to backwards and the sync mode and chopping bits always read zero.
+constexpr u32 otc_control(u32 value) { return (value & 0x51000000u) | 0x2u; }
+
 u32 sanitize_corrupt_chcr(int channel, u32 value) {
   constexpr u32 kChcrLegalMask =
       (1u << 0) | (1u << 1) | (1u << 8) | (0x3u << 9) |
@@ -238,6 +242,9 @@ void DmaController::write(u32 offset, u32 value) {
                    channel, value, sanitized);
         }
         value = sanitized;
+      }
+      if (channel == 6) {
+        value = otc_control(value);
       }
       ch.channel_ctrl = value;
       register_write_debug_[channel].chcr_pc =
