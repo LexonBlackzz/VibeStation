@@ -113,6 +113,7 @@ void Mdec::reset_debug_stats() {
 
 void Mdec::soft_reset_state() {
   control_ = 0;
+  idle_since_reset_ = true;
   command_busy_ = false;
   expect_command_word_ = true;
   command_id_ = 0;
@@ -273,6 +274,7 @@ void Mdec::write_command(u32 value) {
     ++debug_stats_.write_history_count;
   }
 
+  idle_since_reset_ = false;
   if (expect_command_word_ && in_halfword_fifo_.empty()) {
     begin_command(value);
     return;
@@ -428,6 +430,10 @@ u32 Mdec::read_status() const {
                  : current_block_);
   status |= (static_cast<u32>((block + 4u) % 6u) << 16);
 
+  if (idle_since_reset_) {
+    // A console reads 0x80040000 until the first word arrives.
+    return (status & ~0x0007FFFFu) | 0x00040000u;
+  }
   if (!expect_command_word_) {
     const u32 remaining_words =
         (command_id_ == 1) ? ((decode_halfwords_remaining_ + 1u) / 2u)

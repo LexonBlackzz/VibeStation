@@ -208,6 +208,8 @@ public:
 
   // VBlank
   void vblank();
+  // The scanline being drawn, for GPUSTAT bit 31; false in VBlank.
+  void set_odd_scanline(bool odd) { odd_scanline_ = odd; }
 
   System *sys() const { return sys_; }
 
@@ -264,6 +266,7 @@ private:
   bool force_set_mask_bit_ = false;
   bool check_mask_before_draw_ = false;
   bool interlace_field_ = false;
+  bool odd_scanline_ = false; // set at every scanline start
   u32 gpuread_latch_ = 0;
 
   bool frame_complete_ = false;

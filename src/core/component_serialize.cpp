@@ -752,7 +752,8 @@ void Mdec::save_state(std::vector<u8>& buf) const {
 
   write_val(control_);
   write_val(static_cast<u8>(command_busy_));
-  write_val(static_cast<u8>(expect_command_word_));
+  write_val(static_cast<u8>((expect_command_word_ ? 1u : 0u) |
+                            (idle_since_reset_ ? 2u : 0u)));
   write_val(command_id_);
   write_val(command_word_);
   write_val(in_words_remaining_);
@@ -818,7 +819,12 @@ void Mdec::restore_state(const u8*& pos, size_t& remaining) {
 
   read_val(control_);
   { u8 v; read_val(v); command_busy_ = v != 0; }
-  { u8 v; read_val(v); expect_command_word_ = v != 0; }
+  {
+    u8 v;
+    read_val(v);
+    expect_command_word_ = (v & 1u) != 0;
+    idle_since_reset_ = (v & 2u) != 0;
+  }
   read_val(command_id_);
   read_val(command_word_);
   read_val(in_words_remaining_);

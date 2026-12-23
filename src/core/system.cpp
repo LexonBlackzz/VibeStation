@@ -1986,6 +1986,7 @@ void System::run_frame(bool sample_display_diag, bool skip_spu_for_turbo) {
         if ((scanline & 7u) == 0u && grim_ != nullptr && grim_->has_hardware()) {
             grim_hardware_tick(false);
         }
+        gpu_.set_odd_scanline(!in_vblank && (scanline & 1u) != 0);
         if (scanline == vblank_scanline) {
             // VBlank is an edge at the beginning of the first blanked scanline.
             // Keep the GPU notification, timer sync edge, and IRQ observable at
@@ -2998,6 +2999,20 @@ u8 System::read8(u32 addr) {
             note_device_state_changed();
             return value;
         }
+        // Timers
+        if (io >= 0x100 && io < 0x130) {
+            const u32 word = timers_.read((io - 0x100) & ~0x3u) & 0xFFFFu;
+            return static_cast<u8>(word >> ((io & 0x3u) * 8u));
+        }
+        // GPUSTAT
+        if (io >= 0x814 && io < 0x818)
+            return static_cast<u8>(gpu_.read_stat() >> ((io & 0x3u) * 8u));
+        // SPU
+        if (io >= 0xC00 && io < 0xFD0) {
+            sync_spu_to_cpu();
+            const u16 half = spu_.read16((io - 0xC00) & ~0x1u);
+            return static_cast<u8>(half >> ((io & 0x1u) * 8u));
+        }
         // SIO (serial port) - not used by most games, return open bus
         if (io >= 0x050 && io < 0x060) {
             return 0xFF;
@@ -3119,13 +3134,16 @@ u16 System::read16(u32 addr) {
         // CDROM
         if (io >= 0x800 && io < 0x804) {
             note_cdrom_io(phys);
+            // The drive sits on an 8-bit bus that does not count the address
+            // up: a wide access repeats the same port for every byte.
             const u32 port = io - 0x800;
             const u16 lo = cdrom_.read8(port);
-            // RDDATA is a byte FIFO at 1F801802h. Wider reads starting there
-            // must keep consuming FIFO bytes rather than spilling into 803h.
-            const u16 hi = cdrom_.read8(port == 2 ? 2u : std::min<u32>(port + 1, 3));
+            const u16 hi = cdrom_.read8(port);
             return lo | static_cast<u16>(hi << 8);
         }
+        // GPUSTAT
+        if (io >= 0x814 && io < 0x818)
+            return static_cast<u16>(gpu_.read_stat() >> ((io & 0x2u) * 8u));
         // MDEC
         if (io >= 0x820 && io < 0x828) {
             const u32 reg = (io & 0x4u) ? mdec_.read_status() : mdec_.read_data();
@@ -3230,14 +3248,11 @@ u32 System::read32(u32 addr) {
         // CDROM
         if (io >= 0x800 && io < 0x804) {
             note_cdrom_io(phys);
-            const u32 port = io - 0x800;
-            const u32 b0 = cdrom_.read8(port);
-            // RDDATA is a byte FIFO at 1F801802h. Wider reads starting there
-            // must keep consuming FIFO bytes rather than spilling into 803h.
-            const u32 b1 = cdrom_.read8(port == 2 ? 2u : std::min<u32>(port + 1, 3));
-            const u32 b2 = cdrom_.read8(port == 2 ? 2u : std::min<u32>(port + 2, 3));
-            const u32 b3 = cdrom_.read8(port == 2 ? 2u : std::min<u32>(port + 3, 3));
-            return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            u32 word = 0;
+            for (u32 i = 0; i < 4u; ++i) { // same port for every byte
+                word |= static_cast<u32>(cdrom_.read8(io - 0x800)) << (i * 8u);
+            }
+            return word;
         }
         // MDEC
         if (io == 0x820) {
@@ -3525,6 +3540,53 @@ void System::write8(u32 addr, u8 val) {
     log_unhandled_bus_write("write8", phys, val, false, 0, unhandled_w8.total);
 }
 
+bool System::store_whole_register(u32 addr, u32 reg, u32 bytes) {
+    // The CPU drives all 32 bits of the register whatever the store's width,
+    // and the on-chip devices take as many as they have. A console does so for
+    // every register below (ps1-tests cpu/io-access-bitwidth). Stores that do
+    // not start at the register keep going through the byte lanes.
+    const u32 phys = psx::mask_address(addr);
+    if (phys < 0x1F801000u || phys >= 0x1F802000u) {
+        return false;
+    }
+    const u32 io = phys - 0x1F801000u;
+    const bool word_aligned = (io & 0x3u) == 0;
+    // Interrupt controller and DMA: 32-bit registers.
+    if (word_aligned && ((io >= 0x070 && io < 0x078) ||
+                         (io >= 0x080 && io < 0x100))) {
+        write32(addr, reg);
+        return true;
+    }
+    if (bytes != 1u) {
+        return false; // halfword stores already fill a 16-bit register
+    }
+    // Pad port (except its data byte), timers and SPU: 16-bit registers.
+    if ((word_aligned && io >= 0x100 && io < 0x130) ||
+        (io >= 0x048 && io < 0x050 && (io & 0x1u) == 0)) {
+        write16(addr, static_cast<u16>(reg));
+        return true;
+    }
+    if (io >= 0xC00) {
+        if ((io & 0x1u) == 0) { // the SPU ignores bytes at odd addresses
+            write16(addr, static_cast<u16>(reg));
+        }
+        return true;
+    }
+    return false;
+}
+
+void System::cpu_store8(u32 addr, u32 reg) {
+    if (!store_whole_register(addr, reg, 1u)) {
+        write8(addr, static_cast<u8>(reg));
+    }
+}
+
+void System::cpu_store16(u32 addr, u32 reg) {
+    if (!store_whole_register(addr, reg, 2u)) {
+        write16(addr, static_cast<u16>(reg));
+    }
+}
+
 void System::write16(u32 addr, u16 val) {
     static BusWarnLimiter unhandled_w16_io;
     static BusWarnLimiter unhandled_w16;
@@ -3675,8 +3737,7 @@ void System::write16(u32 addr, u16 val) {
         if (io >= 0x800 && io < 0x804) {
             note_cdrom_io(phys);
             cdrom_.write8(io - 0x800, static_cast<u8>(val & 0xFF));
-            cdrom_.write8(std::min<u32>(io - 0x800 + 1, 3),
-                static_cast<u8>((val >> 8) & 0xFF));
+            cdrom_.write8(io - 0x800, static_cast<u8>((val >> 8) & 0xFF));
             return;
         }
         if (io >= 0x810 && io < 0x818) {
@@ -4006,13 +4067,9 @@ void System::write32(u32 addr, u32 val) {
         // CDROM
         if (io >= 0x800 && io < 0x804) {
             note_cdrom_io(phys);
-            cdrom_.write8(io - 0x800, static_cast<u8>(val & 0xFF));
-            cdrom_.write8(std::min<u32>(io - 0x800 + 1, 3),
-                static_cast<u8>((val >> 8) & 0xFF));
-            cdrom_.write8(std::min<u32>(io - 0x800 + 2, 3),
-                static_cast<u8>((val >> 16) & 0xFF));
-            cdrom_.write8(std::min<u32>(io - 0x800 + 3, 3),
-                static_cast<u8>((val >> 24) & 0xFF));
+            for (u32 i = 0; i < 4u; ++i) { // same port for every byte
+                cdrom_.write8(io - 0x800, static_cast<u8>(val >> (i * 8u)));
+            }
             return;
         }
         // MDEC

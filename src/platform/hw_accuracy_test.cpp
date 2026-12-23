@@ -729,8 +729,9 @@ void test_dma_otc_control_bits() {
 
 // Runs `program` at 0x80010000 and returns the cycles its first
 // `instructions` instructions take, on the CPU backend selected by the caller.
+// v0 starts as `counter`, v1 as `pointer`; `result` receives a0.
 u64 time_program(const std::vector<u32> &program, u32 instructions,
-                 u32 counter, u32 pointer) {
+                 u32 counter, u32 pointer, u32 *result = nullptr) {
   constexpr u32 kEntry = 0x80010000u;
   auto sys = make_system();
   for (size_t i = 0; i < program.size(); ++i) {
@@ -747,6 +748,9 @@ u64 time_program(const std::vector<u32> &program, u32 instructions,
   u32 done = 0;
   for (int slice = 0; done < instructions && slice < 100000; ++slice) {
     done += sys->cpu().run_slice(1000000u, instructions - done).instructions;
+  }
+  if (result != nullptr) {
+    *result = sys->cpu().reg(4);
   }
   return done == instructions ? sys->cpu().cycle_count() - start : 0;
 }
@@ -827,6 +831,96 @@ void test_cpu_timing_console_log() {
   g_cpu_execution_mode = old_mode;
 }
 
+// ── Narrow access to hardware registers ────────────────────────────────
+
+struct WidthRow {
+  const char *name;
+  u32 address;
+  // Value read back after storing 0x12345678, for ps1-tests'
+  // cpu/io-access-bitwidth: [read 32/16/8][write 8/16/32]. kSkip where the log
+  // has a crash or leftovers of an earlier bus cycle.
+  u32 console[3][3];
+  u32 mask32; // bits of a 32-bit read that belong to the register
+};
+constexpr u32 kSkip = 0xDEADBEEFu;
+constexpr WidthRow kWidthRows[] = {
+    {"dma0_addr", 0x1F801080u,
+     {{0x345678u, 0x345678u, 0x345678u}, {0x5678u, 0x5678u, kSkip},
+      {0x78u, kSkip, kSkip}}, 0xFFFFFFFFu},
+    {"dma_control", 0x1F8010F0u,
+     {{0x12345678u, 0x12345678u, 0x12345678u}, {0x5678u, 0x5678u, kSkip},
+      {0x78u, kSkip, kSkip}}, 0xFFFFFFFFu},
+    {"dma_interrupt", 0x1F8010F4u,
+     {{0x340038u, 0x340038u, 0x340038u}, {0x38u, 0x38u, kSkip},
+      {0x38u, kSkip, kSkip}}, 0xFFFFFFFFu},
+    {"joy_mode", 0x1F801048u,
+     {{0x38u, 0x38u, 0x38u}, {0x38u, 0x38u, kSkip}, {0x38u, kSkip, kSkip}},
+     0xFFFFFFFFu},
+    {"joy_ctrl", 0x1F80104Au,
+     {{kSkip, kSkip, kSkip}, {0u, 0u, kSkip}, {0u, kSkip, kSkip}},
+     0xFFFFFFFFu},
+    {"i_mask", 0x1F801074u,
+     {{0x678u, 0x678u, 0x678u}, {0x678u, 0x678u, kSkip},
+      {0x78u, kSkip, kSkip}}, 0xFFFFu},
+    {"timer0_target", 0x1F801108u,
+     {{0x5678u, 0x5678u, 0x5678u}, {0x5678u, 0x5678u, kSkip},
+      {0x78u, kSkip, kSkip}}, 0xFFFFu},
+    {"cdrom_status", 0x1F801800u,
+     {{0x18181818u, 0x1A1A1A1Au, 0x1A1A1A1Au}, {0x1818u, 0x1A1Au, kSkip},
+      {0x18u, kSkip, kSkip}}, 0xFFFFFFFFu},
+    {"mdec_status", 0x1F801824u,
+     {{0x80040000u, 0x80040000u, 0x80040000u}, {0u, 0u, kSkip},
+      {0u, kSkip, kSkip}}, 0xFFFFFFFFu},
+    {"spu_control", 0x1F801DAAu,
+     {{kSkip, kSkip, kSkip}, {0x5678u, 0x5678u, kSkip}, {0x78u, kSkip, kSkip}},
+     0xFFFFFFFFu},
+};
+
+void test_register_access_widths() {
+  const CpuExecutionMode old_mode = g_cpu_execution_mode;
+  constexpr u32 kStores[3] = {0xA0620000u, 0xA4620000u, 0xAC620000u};
+  constexpr u32 kLoads[3] = {0x8C640000u, 0x94640000u, 0x90640000u};
+  for (const bool recompiler : {false, true}) {
+    g_cpu_execution_mode = recompiler ? CpuExecutionMode::Recompiler
+                                      : CpuExecutionMode::Interpreter;
+    std::string wrong;
+    int bad = 0;
+    int checked = 0;
+    for (const WidthRow &row : kWidthRows) {
+      for (int read = 0; read < 3; ++read) {
+        for (int write = 0; write < 3; ++write) {
+          u32 console = row.console[read][write];
+          if (console == kSkip) {
+            continue;
+          }
+          u32 got = 0;
+          time_program({kStores[write], 0u, kLoads[read], 0u, 0u}, 5u,
+                       0x12345678u, row.address, &got);
+          got &= read == 0 ? row.mask32 : 0xFFFFFFFFu;
+          ++checked;
+          if (got != console) {
+            ++bad;
+            wrong += format("%s w%d r%d %X(%X) ", row.name, 8 << write,
+                            32 >> read, got, console);
+          }
+        }
+      }
+    }
+    report(recompiler ? "register_widths_match_console_recompiler"
+                      : "register_widths_match_console_interpreter",
+           bad == 0, format("%d of %d wrong ", bad, checked) + wrong);
+  }
+  g_cpu_execution_mode = old_mode;
+
+  // At 240 lines GPUSTAT bit 31 follows the scanline: odd lines read 1, even
+  // lines and the vertical blank 0.
+  auto sys = make_system();
+  sys->write32(kGp1, 0x08000001u);
+  report("gpustat_odd_line_bit_is_clear_in_vblank",
+         (sys->read32(kGp1) & 0x80000000u) == 0,
+         format("stat=%08X", sys->read32(kGp1)));
+}
+
 } // namespace
 
 int run_hw_accuracy_tests() {
@@ -838,6 +932,7 @@ int run_hw_accuracy_tests() {
   test_spu_capture_buffers();
   test_pad_ports();
   test_cpu_timing_console_log();
+  test_register_access_widths();
   test_gpu_interpolation_console_capture();
   test_gpu_sprite_flip_console_capture();
   test_gpu_lines_console_capture();

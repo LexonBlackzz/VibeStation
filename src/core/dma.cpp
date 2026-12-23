@@ -6,7 +6,7 @@
 
 namespace {
 constexpr u32 kStreamingDmaSliceWords = 96u;
-constexpr u32 kDicrWriteMask = 0x00FF807Fu;
+constexpr u32 kDicrWriteMask = 0x00FF803Fu;
 constexpr u32 kDicrResetMask = 0x7F000000u;
 
 bool is_streaming_dma_channel(int channel) {

@@ -560,6 +560,10 @@ public:
   u32 read32(u32 addr);
   void write8(u32 addr, u8 val);
   void write16(u32 addr, u16 val);
+  // Stores from the CPU, with the whole source register: narrow stores to
+  // on-chip registers write more than the bytes they name.
+  void cpu_store8(u32 addr, u32 reg);
+  void cpu_store16(u32 addr, u32 reg);
   void write32(u32 addr, u32 val);
   const u8 *jit_main_ram_data() const { return ram_.data(); }
   u8 *jit_main_ram_data_mut() { return ram_.data(); }
@@ -685,6 +689,7 @@ public:
   const Timer &debug_timer(int index) const {
     return timers_.debug_timer(index);
   }
+  bool store_whole_register(u32 addr, u32 reg, u32 bytes);
   bool debug_timer_hblank_active() const {
     return timers_.debug_hblank_active();
   }

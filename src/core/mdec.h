@@ -163,6 +163,7 @@ private:
   u32 control_ = 0;
   bool command_busy_ = false;
   bool expect_command_word_ = true;
+  bool idle_since_reset_ = true; // no word received yet
   u8 command_id_ = 0;
   u32 command_word_ = 0;
   u32 in_words_remaining_ = 0;

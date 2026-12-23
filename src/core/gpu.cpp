@@ -2380,8 +2380,9 @@ u32 Gpu::read_stat() const {
     // PSX-SPX: bit 31 = "Drawing even/odd lines in interlace mode
     //   (0=Even or Vblank, 1=Odd)"
     // bit 13 = "Interlace Field (or, always 1 when GP1(08h).5=0)"
-    // When interlace is off, bit 31 should always report 1 (odd).
-    bool field_bit = display_.interlaced ? interlace_field_ : true;
+    // Without interlace, bit 31 follows the scanline and is 0 in VBlank.
+    const bool field_bit =
+        display_.interlaced ? interlace_field_ : odd_scanline_;
     stat |= (field_bit ? 1u : 0u) << 31;
     return stat;
 }

@@ -1440,10 +1440,10 @@ void Cpu::store32(u32 addr, u32 value) {
   add_cycle_penalty(cpu_data_write_penalty(addr));
 }
 
-void Cpu::store16(u32 addr, u16 value) {
+void Cpu::store16(u32 addr, u32 value) {
   if (g_log_fmv_diagnostics) {
-    rr4_diag::on_store16(rr4_diag_state_, current_pc_, addr, value, gpr_,
-                         cycles_, *sys_);
+    rr4_diag::on_store16(rr4_diag_state_, current_pc_, addr,
+                         static_cast<u16>(value), gpr_, cycles_, *sys_);
   }
 
   if (addr & 1) {
@@ -1456,17 +1456,17 @@ void Cpu::store16(u32 addr, u16 value) {
     invalidate_icache_line(addr);
     return;
   }
-  sys_->write16(addr, value);
+  sys_->cpu_store16(addr, value);
   add_cycle_penalty(cpu_data_write_penalty(addr));
 }
 
-void Cpu::store8(u32 addr, u8 value) {
+void Cpu::store8(u32 addr, u32 value) {
   if (cop0_sr_ & (1u << 16)) {
     // Isc=1: stores hit the ICache and invalidate the line.
     invalidate_icache_line(addr);
     return;
   }
-  sys_->write8(addr, value);
+  sys_->cpu_store8(addr, value);
   add_cycle_penalty(cpu_data_write_penalty(addr));
 }
 
@@ -3663,7 +3663,7 @@ void Cpu::op_sb(u32 i) {
           gpr_[13], gpr_[14], gpr_[15]);
     }
   }
-  store8(addr, static_cast<u8>(gpr_[rt(i)]));
+  store8(addr, gpr_[rt(i)]);
 }
 
 void Cpu::op_sh(u32 i) {
@@ -3671,7 +3671,7 @@ void Cpu::op_sh(u32 i) {
   if (g_log_fmv_diagnostics) {
     rr4_diag::on_op_sh(rr4_diag_state_, current_pc_, i, addr, gpr_);
   }
-  store16(addr, static_cast<u16>(gpr_[rt(i)]));
+  store16(addr, gpr_[rt(i)]);
 }
 
 void Cpu::op_sw(u32 i) {

@@ -390,6 +390,15 @@ u8 Sio::read8(u32 offset) const {
     }
     return value;
   }
+  case 0x4:
+  case 0x5:
+  case 0x8:
+  case 0x9:
+  case 0xA:
+  case 0xB:
+  case 0xE:
+  case 0xF:
+    return static_cast<u8>(read16(offset & ~1u) >> ((offset & 1u) * 8u));
   default:
     LOG_WARN("SIO: Unhandled read8 at offset 0x%X", offset);
     return kOpenBusByte;
@@ -557,7 +566,7 @@ void Sio::write16(u32 offset, u16 val) {
     break;
 
   case 0x8:
-    mode_ = val;
+    mode_ = static_cast<u16>(val & 0x013Fu); // the other bits do not exist
     if (g_trace_sio &&
         trace_should_log(g_sio_trace_counter, g_trace_burst_sio,
                          g_trace_stride_sio)) {
@@ -637,8 +646,8 @@ void Sio::write32(u32 offset, u32 val) {
     break;
 
   case 0x8:
+    // A word store only reaches JOY_MODE; JOY_CTRL next to it stays as it is.
     write16(0x8, static_cast<u16>(val & 0xFFFFu));
-    write16(0xA, static_cast<u16>((val >> 16) & 0xFFFFu));
     break;
 
   default:

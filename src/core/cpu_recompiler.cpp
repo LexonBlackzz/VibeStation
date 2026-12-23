@@ -703,7 +703,7 @@ void v4_bus_write8(System *sys, u32 phys, u32 value,
                    u32 resident_cycles) {
   if (sys != nullptr) {
     sys->jit_begin_bus_access(phys, resident_cycles);
-    sys->write8(phys, static_cast<u8>(value));
+    sys->cpu_store8(phys, value);
     sys->jit_end_bus_access();
   }
 }
@@ -712,7 +712,7 @@ void v4_bus_write16(System *sys, u32 phys, u32 value,
                     u32 resident_cycles) {
   if (sys != nullptr) {
     sys->jit_begin_bus_access(phys, resident_cycles);
-    sys->write16(phys, static_cast<u16>(value));
+    sys->cpu_store16(phys, value);
     sys->jit_end_bus_access();
   }
 }

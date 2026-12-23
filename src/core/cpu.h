@@ -707,8 +707,8 @@ private:
   u16 load16(u32 addr);
   u8 load8(u32 addr);
   void store32(u32 addr, u32 value);
-  void store16(u32 addr, u16 value);
-  void store8(u32 addr, u8 value);
+  void store16(u32 addr, u32 value); // whole register, see System::cpu_store16
+  void store8(u32 addr, u32 value);
 
   // ── Instruction Decode ─────────────────────────────────────────
   void execute(u32 instruction);
